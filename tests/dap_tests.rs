@@ -1,0 +1,1106 @@
+//! Integration & security tests for `oms-tool-dap`
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3).
+
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use oms_confinement::{spawn_confined, ConfinementPolicy};
+use oms_contracts::{
+    ApprovalSeverity, AuthorizationDomain, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock,
+    ContractSlot, FsConstraints, LogicalCallId, ModuleId, ModuleManifest, ModuleTransport,
+    MountMode, PublisherId, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass,
+    ToolInvocation, TrustClass, TurnId,
+};
+use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
+use oms_sdk::{
+    default_handshake_info, CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse,
+    HostFsReadRequest, HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool,
+    ToolExecutionContext,
+};
+use oms_tool_dap::{
+    authorize_debug_action_with_kernel, classify_debug_action, is_readonly_action_name,
+    module_manifest_toml, read_dap_frame, DapAdapterPrincipal, DapClientConfig, DapError,
+    DapEvaluateContext, DapExecutionMode, DapLaunchRequest, DapSessionManager, DapSessionStatus,
+    DapTool, DapToolConfig, DebugAction, DAP_TOOL_ID, DEBUG_READONLY_ACTIONS, MODULE_ID,
+};
+use oms_wire::{WireDeadlines, WireLimits};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::BufReader;
+
+fn mock_dap_adapter_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_oms_mock_dap_adapter"))
+}
+
+fn dap_rpc_server_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_oms-tool-dap"))
+}
+
+struct NoopHostProxy;
+
+#[async_trait]
+impl HostCapProxy for NoopHostProxy {
+    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused in dap test".into()))
+    }
+
+    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused in dap test".into()))
+    }
+}
+
+fn make_ctx(call_id: u64) -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(NoopHostProxy),
+        progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
+        cancel: CancelSignal::never(),
+    }
+}
+
+fn make_invocation(
+    session_id: SessionId,
+    call_id: u64,
+    args: serde_json::Value,
+    granted_capabilities: Vec<CapabilitySpec>,
+) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::new(call_id),
+        tool_id: DAP_TOOL_ID.to_owned(),
+        arguments_json: args,
+        session_id,
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities,
+    }
+}
+
+fn full_debug_parent_caps(scope: ResourceScope) -> CapabilitySet {
+    let mut flags = CapFlags::empty();
+    flags.fs_read = true;
+    flags.process_spawn = true;
+    flags.delegate = true;
+    CapabilitySet {
+        flags,
+        resource_scope: scope,
+        secret_scope: ResourceScope::Empty,
+    }
+}
+
+async fn wait_until_pid_gone(pid: u32) -> bool {
+    let proc_path = format!("/proc/{pid}/status");
+    for _ in 0..80 {
+        if !Path::new(&proc_path).exists() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    !Path::new(&proc_path).exists()
+}
+
+// ============================================================================
+// TEST 1: Live Confined Stdio Round-Trip Against `oms_mock_dap_adapter`
+// ============================================================================
+
+#[tokio::test]
+async fn test_1_live_stdio_dap_roundtrip_launch_breakpoint_inspect_eval_continue_disconnect() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bin_dir = tmp.path().join("bin");
+    let src_dir = tmp.path().join("src");
+    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    std::fs::create_dir_all(&src_dir).expect("mkdir src");
+    std::fs::write(bin_dir.join("my_app"), b"ELF-stub").expect("write app");
+    std::fs::write(
+        src_dir.join("main.rs"),
+        "fn main() {\n    compute_target();\n}\n",
+    )
+    .expect("write main.rs");
+
+    let oms_session = SessionId::new(1);
+    let scope = ResourceScope::Single(10);
+    let auth_domain = AuthorizationDomain::new("dap-test-1").unwrap();
+    let principal = Arc::new(
+        DapAdapterPrincipal::attenuate(
+            "mock-lldb",
+            oms_session,
+            auth_domain,
+            full_debug_parent_caps(scope),
+            full_debug_parent_caps(scope),
+        )
+        .expect("attenuate DAP principal"),
+    );
+
+    let mgr = DapSessionManager::new(
+        tmp.path(),
+        DapClientConfig::for_workspace(tmp.path()),
+        DapExecutionMode::OsConfined,
+    )
+    .expect("create DapSessionManager");
+
+    // 1. launch
+    let launch_snap = mgr
+        .launch(
+            oms_session,
+            DapLaunchRequest {
+                dap_session_id: Some("debug-1".to_owned()),
+                adapter_name: "mock-lldb".to_owned(),
+                adapter_program: mock_dap_adapter_bin(),
+                adapter_args: Vec::new(),
+                program: "bin/my_app".to_owned(),
+                program_args: vec!["--verbose".to_owned()],
+                cwd: None,
+                stop_on_entry: false,
+                accepts_directory_program: false,
+                principal: Some(Arc::clone(&principal)),
+            },
+        )
+        .await
+        .expect("launch confined DAP session");
+    assert_eq!(launch_snap.session_id, "debug-1");
+    let adapter_pid = mgr
+        .adapter_pid(oms_session, Some("debug-1"))
+        .await
+        .unwrap()
+        .expect("adapter pid");
+    assert!(Path::new(&format!("/proc/{adapter_pid}/status")).exists());
+
+    // 2. set_breakpoint (+ instruction breakpoint)
+    let (_bp_snap, bp_path, bps) = mgr
+        .set_breakpoint(oms_session, Some("debug-1"), "src/main.rs", 24, None, None)
+        .await
+        .expect("set_breakpoint");
+    assert!(bp_path.ends_with("src/main.rs"));
+    assert_eq!(bps.len(), 1);
+    assert!(bps[0].verified);
+    assert_eq!(bps[0].line, 24);
+
+    let (_ibp_snap, ibps) = mgr
+        .set_instruction_breakpoint(
+            oms_session,
+            Some("debug-1"),
+            "0x401000".to_owned(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("set_instruction_breakpoint");
+    assert_eq!(ibps.len(), 1);
+    assert!(ibps[0].verified);
+
+    // 3. continue -> hits breakpoint (`stopped` event buffered!)
+    let hit = mgr
+        .continue_exec(
+            oms_session,
+            Some("debug-1"),
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("continue to breakpoint");
+    assert!(!hit.timed_out);
+    assert_eq!(hit.state, DapSessionStatus::Stopped);
+    assert_eq!(hit.snapshot.stop_reason.as_deref(), Some("breakpoint"));
+    assert_eq!(hit.snapshot.hit_breakpoint_ids, vec![1]);
+
+    // Verify buffered events captured `initialized`, `breakpoint`, `output`, `stopped`!
+    let events = mgr
+        .buffered_events(oms_session, Some("debug-1"))
+        .await
+        .expect("buffered_events");
+    assert!(events.iter().any(|e| e.event == "initialized"));
+    assert!(events.iter().any(|e| e.event == "breakpoint"));
+    assert!(events.iter().any(|e| e.event == "output"));
+    assert!(events.iter().any(|e| e.event == "stopped"));
+
+    // 4. threads
+    let (_t_snap, threads) = mgr
+        .threads(oms_session, Some("debug-1"))
+        .await
+        .expect("threads");
+    assert_eq!(threads.len(), 2);
+    assert_eq!(threads[0].name, "main");
+
+    // 5. stack_trace
+    let (_st_snap, frames) = mgr
+        .stack_trace(oms_session, Some("debug-1"), Some(1), Some(10))
+        .await
+        .expect("stack_trace");
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].name, "compute_target");
+    assert_eq!(frames[0].line, 24);
+
+    // 6. scopes
+    let (_sc_snap, scopes) = mgr
+        .scopes(oms_session, Some("debug-1"), frames[0].id)
+        .await
+        .expect("scopes");
+    assert_eq!(scopes.len(), 2);
+    assert_eq!(scopes[0].name, "Locals");
+
+    // 7. variables
+    let (_var_snap, vars) = mgr
+        .variables(oms_session, Some("debug-1"), scopes[0].variables_reference)
+        .await
+        .expect("variables");
+    assert_eq!(vars.len(), 2);
+    assert_eq!(vars[0].name, "counter");
+    assert_eq!(vars[0].value, "42");
+
+    // 8. evaluate (watch & repl) + disassemble + read_memory + loaded_sources + modules
+    let (_ev_snap, eval_watch) = mgr
+        .evaluate(
+            oms_session,
+            Some("debug-1"),
+            "counter + 1",
+            DapEvaluateContext::Watch,
+            Some(frames[0].id),
+        )
+        .await
+        .expect("evaluate watch");
+    assert_eq!(eval_watch.result, "43");
+
+    let (_ev_snap2, eval_repl) = mgr
+        .evaluate(
+            oms_session,
+            Some("debug-1"),
+            "info registers",
+            DapEvaluateContext::Repl,
+            Some(frames[0].id),
+        )
+        .await
+        .expect("evaluate repl");
+    assert!(eval_repl.result.contains("[repl] info registers"));
+
+    let (_, disasm) = mgr
+        .disassemble(
+            oms_session,
+            Some("debug-1"),
+            "0x401000",
+            4,
+            None,
+            None,
+            Some(true),
+        )
+        .await
+        .expect("disassemble");
+    assert_eq!(disasm.len(), 1);
+    assert_eq!(disasm[0].instruction, "push rbp");
+
+    let (_, mem) = mgr
+        .read_memory(oms_session, Some("debug-1"), "0x7fff0000", 8, None)
+        .await
+        .expect("read_memory");
+    assert_eq!(mem.data.as_deref(), Some("T01TX0RBQCE="));
+
+    let (_, sources) = mgr
+        .loaded_sources(oms_session, Some("debug-1"))
+        .await
+        .expect("loaded_sources");
+    assert_eq!(sources.len(), 1);
+
+    let (_, modules) = mgr
+        .modules(oms_session, Some("debug-1"), None, None)
+        .await
+        .expect("modules");
+    assert_eq!(modules.len(), 1);
+    assert_eq!(modules[0].name, "app");
+
+    // 9. step_over advances line 24 -> 25
+    let stepped = mgr
+        .step_over(oms_session, Some("debug-1"), Some(1), Duration::from_secs(3))
+        .await
+        .expect("step_over");
+    assert_eq!(stepped.state, DapSessionStatus::Stopped);
+    let (_, frames_after_step) = mgr
+        .stack_trace(oms_session, Some("debug-1"), Some(1), Some(5))
+        .await
+        .expect("stack_trace after step");
+    assert_eq!(frames_after_step[0].line, 25);
+
+    // 10. continue -> program runs to completion (`terminated`, exitCode = 0)
+    let done = mgr
+        .continue_exec(
+            oms_session,
+            Some("debug-1"),
+            Some(1),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("continue to completion");
+    assert_eq!(done.state, DapSessionStatus::Terminated);
+    assert_eq!(done.snapshot.exit_code, Some(0));
+
+    let (_, output_text, output_truncated) = mgr
+        .output(oms_session, Some("debug-1"))
+        .await
+        .expect("output");
+    assert!(!output_truncated);
+    assert!(output_text.contains("hitting breakpoint"));
+    assert!(output_text.contains("finished with answer=42"));
+
+    // 11. disconnect -> cleanly terminates & reaps adapter subprocess!
+    mgr.disconnect(oms_session, Some("debug-1"), true)
+        .await
+        .expect("disconnect");
+    assert!(
+        wait_until_pid_gone(adapter_pid).await,
+        "confined DAP adapter PID {adapter_pid} must be reaped after disconnect"
+    );
+    assert!(mgr.list_sessions(oms_session).await.is_empty());
+}
+
+// ============================================================================
+// TEST 2: Action Classifier & `oms-kernel` Read-Only vs Exec/Critical Enforcement
+// ============================================================================
+
+#[tokio::test]
+async fn test_2_action_classifier_and_oms_kernel_capability_admission() {
+    // 1. Verify exact `DEBUG_READONLY_ACTIONS` set matches upstream `debug.ts`!
+    assert_eq!(DEBUG_READONLY_ACTIONS.len(), 10);
+    let readonly_enums = [
+        DebugAction::Sessions,
+        DebugAction::Threads,
+        DebugAction::StackTrace,
+        DebugAction::Scopes,
+        DebugAction::Variables,
+        DebugAction::Disassemble,
+        DebugAction::ReadMemory,
+        DebugAction::LoadedSources,
+        DebugAction::Modules,
+        DebugAction::Output,
+    ];
+    for action in readonly_enums {
+        assert!(is_readonly_action_name(action.as_str()));
+        let c = classify_debug_action(action, None);
+        assert!(c.is_read_only);
+        assert_eq!(c.scheduling_class, SchedulingClass::Read);
+        assert_eq!(c.approval_severity, ApprovalSeverity::Low);
+        assert!(!c.requires_debug_control);
+    }
+
+    // 2. Verify `attach` is `SchedulingClass::Exec` + `ApprovalSeverity::Critical`!
+    let attach_c = classify_debug_action(DebugAction::Attach, None);
+    assert!(!attach_c.is_read_only);
+    assert_eq!(attach_c.scheduling_class, SchedulingClass::Exec);
+    assert_eq!(attach_c.approval_severity, ApprovalSeverity::Critical);
+    assert!(attach_c.requires_debug_control);
+
+    // 3. Verify `evaluate`: `watch` is Read/Low, whereas `repl` (and default None) is Exec/High!
+    let eval_watch = classify_debug_action(DebugAction::Evaluate, Some(DapEvaluateContext::Watch));
+    assert!(eval_watch.is_read_only);
+    assert_eq!(eval_watch.scheduling_class, SchedulingClass::Read);
+    assert!(!eval_watch.requires_debug_control);
+
+    for repl_opt in [None, Some(DapEvaluateContext::Repl)] {
+        let eval_repl = classify_debug_action(DebugAction::Evaluate, repl_opt);
+        assert!(!eval_repl.is_read_only);
+        assert_eq!(eval_repl.scheduling_class, SchedulingClass::Exec);
+        assert_eq!(eval_repl.approval_severity, ApprovalSeverity::High);
+        assert!(eval_repl.requires_debug_control);
+    }
+
+    // 4. Verify all other mutating/exec actions require `SchedulingClass::Exec` + `ApprovalSeverity::High`!
+    let exec_actions = [
+        DebugAction::Launch,
+        DebugAction::SetBreakpoint,
+        DebugAction::RemoveBreakpoint,
+        DebugAction::SetInstructionBreakpoint,
+        DebugAction::Continue,
+        DebugAction::StepOver,
+        DebugAction::StepIn,
+        DebugAction::StepOut,
+        DebugAction::Pause,
+        DebugAction::Disconnect,
+        DebugAction::Terminate,
+    ];
+    for action in exec_actions {
+        assert!(!is_readonly_action_name(action.as_str()));
+        let c = classify_debug_action(action, None);
+        assert!(!c.is_read_only);
+        assert_eq!(c.scheduling_class, SchedulingClass::Exec);
+        assert_eq!(c.approval_severity, ApprovalSeverity::High);
+        assert!(c.requires_debug_control);
+    }
+
+    // 5. Test `oms-kernel` capability check + live `DapTool` execution under Read-Only grant!
+    let scope = ResourceScope::Single(42);
+    let mut readonly_flags = CapFlags::empty();
+    readonly_flags.fs_read = true;
+    let readonly_set = CapabilitySet {
+        flags: readonly_flags,
+        resource_scope: scope,
+        secret_scope: ResourceScope::Empty,
+    };
+    let readonly_layers = AuthorityLayers {
+        admin: CapabilitySet::unbounded(),
+        user: CapabilitySet::unbounded(),
+        module: CapabilitySet::unbounded(),
+        session: readonly_set,
+        parent: CapabilitySet::unbounded(),
+        invocation: readonly_set,
+    };
+
+    // Kernel check directly:
+    assert!(authorize_debug_action_with_kernel(
+        &classify_debug_action(DebugAction::StackTrace, None),
+        &readonly_layers,
+        scope
+    )
+    .is_ok());
+    assert!(authorize_debug_action_with_kernel(
+        &classify_debug_action(DebugAction::Variables, None),
+        &readonly_layers,
+        scope
+    )
+    .is_ok());
+    assert!(authorize_debug_action_with_kernel(
+        &classify_debug_action(DebugAction::Attach, None),
+        &readonly_layers,
+        scope
+    )
+    .is_err());
+    assert!(authorize_debug_action_with_kernel(
+        &classify_debug_action(DebugAction::Launch, None),
+        &readonly_layers,
+        scope
+    )
+    .is_err());
+    assert!(authorize_debug_action_with_kernel(
+        &classify_debug_action(DebugAction::Evaluate, Some(DapEvaluateContext::Repl)),
+        &readonly_layers,
+        scope
+    )
+    .is_err());
+
+    // Live `DapTool` check with an already-paused debug session:
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").unwrap();
+    let oms_session = SessionId::new(2);
+    let mgr = Arc::new(
+        DapSessionManager::new(
+            tmp.path(),
+            DapClientConfig::for_workspace(tmp.path()),
+            DapExecutionMode::CleanEnvProcess,
+        )
+        .unwrap(),
+    );
+    mgr.launch(
+        oms_session,
+        DapLaunchRequest {
+            dap_session_id: Some("ro-sess".to_owned()),
+            adapter_name: "mock".to_owned(),
+            adapter_program: mock_dap_adapter_bin(),
+            adapter_args: Vec::new(),
+            program: "app".to_owned(),
+            program_args: Vec::new(),
+            cwd: None,
+            stop_on_entry: true,
+            accepts_directory_program: false,
+            principal: None,
+        },
+    )
+    .await
+    .expect("pre-launch stopped session");
+
+    let readonly_tool = DapTool::with_session_manager(
+        DapToolConfig::new(tmp.path())
+            .with_adapter_command("mock", mock_dap_adapter_bin(), std::iter::empty::<String>())
+            .with_authority_layers(readonly_layers, scope),
+        Arc::clone(&mgr),
+    );
+
+    let readonly_grant = vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+        subpath: None,
+        constraints: FsConstraints::default(),
+    }];
+
+    // Read-only `stack_trace`, `variables`, and `evaluate(watch)` SUCCEED!
+    let st_out = readonly_tool
+        .execute(
+            make_invocation(
+                oms_session,
+                1,
+                serde_json::json!({ "action": "stack_trace" }),
+                readonly_grant.clone(),
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect("read-only stack_trace must be admitted");
+    assert!(!st_out.is_error);
+    assert_eq!(st_out.details_json["read_only"], true);
+
+    let var_out = readonly_tool
+        .execute(
+            make_invocation(
+                oms_session,
+                2,
+                serde_json::json!({ "action": "variables", "variable_ref": 200 }),
+                readonly_grant.clone(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("read-only variables must be admitted");
+    assert!(!var_out.is_error);
+
+    let watch_out = readonly_tool
+        .execute(
+            make_invocation(
+                oms_session,
+                3,
+                serde_json::json!({
+                    "action": "evaluate",
+                    "expression": "counter + 1",
+                    "context": "watch"
+                }),
+                readonly_grant.clone(),
+            ),
+            make_ctx(3),
+        )
+        .await
+        .expect("evaluate(watch) must be admitted under read-only grant");
+    assert_eq!(watch_out.details_json["evaluation"]["result"], "43");
+
+    // Mutating / Exec actions (`attach`, `launch`, `evaluate(repl)`, `continue`) FAIL CLOSED!
+    for denied_args in [
+        serde_json::json!({ "action": "attach", "pid": 1234 }),
+        serde_json::json!({ "action": "launch", "program": "app" }),
+        serde_json::json!({ "action": "evaluate", "expression": "call exit(0)", "context": "repl" }),
+        serde_json::json!({ "action": "evaluate", "expression": "default_is_repl" }),
+        serde_json::json!({ "action": "continue" }),
+    ] {
+        let err = readonly_tool
+            .execute(
+                make_invocation(oms_session, 9, denied_args.clone(), readonly_grant.clone()),
+                make_ctx(9),
+            )
+            .await
+            .expect_err(&format!("{denied_args} MUST be denied under read-only grant"));
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for {denied_args}, got {err:?}"
+        );
+    }
+
+    mgr.shutdown_all().await;
+}
+
+// ============================================================================
+// TEST 3: Outside-Workspace `launch.program` and Breakpoint Paths Rejected
+// ============================================================================
+
+#[tokio::test]
+async fn test_3_outside_workspace_launch_program_and_breakpoint_paths_rejected_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_prog = outside.path().join("evil_bin");
+    std::fs::write(&outside_prog, b"bin").unwrap();
+
+    let symlink_prog = tmp.path().join("symlink_escape_bin");
+    symlink(&outside_prog, &symlink_prog).expect("create escape symlink");
+    std::fs::write(tmp.path().join("good_app"), b"bin").unwrap();
+
+    let oms_session = SessionId::new(3);
+    let mgr = DapSessionManager::new(
+        tmp.path(),
+        DapClientConfig::for_workspace(tmp.path()),
+        DapExecutionMode::CleanEnvProcess,
+    )
+    .unwrap();
+
+    // 1. Outside-workspace `launch.program` rejected BEFORE spawning any adapter!
+    for bad_program in [
+        "/etc/passwd",
+        "../outside_bin",
+        "sub/../../outside_bin",
+        "~/.bashrc",
+        "symlink_escape_bin",
+    ] {
+        let err = mgr
+            .launch(
+                oms_session,
+                DapLaunchRequest {
+                    dap_session_id: None,
+                    adapter_name: "mock".to_owned(),
+                    adapter_program: mock_dap_adapter_bin(),
+                    adapter_args: Vec::new(),
+                    program: bad_program.to_owned(),
+                    program_args: Vec::new(),
+                    cwd: None,
+                    stop_on_entry: false,
+                    accepts_directory_program: false,
+                    principal: None,
+                },
+            )
+            .await
+            .expect_err(&format!("launch.program `{bad_program}` must fail closed"));
+        assert!(
+            matches!(err, DapError::OutsideWorkspace { .. }),
+            "expected OutsideWorkspace for `{bad_program}`, got {err:?}"
+        );
+    }
+    assert!(
+        mgr.list_sessions(oms_session).await.is_empty(),
+        "rejected launches must never register a session"
+    );
+
+    // 2. Launch a valid session, then verify outside-workspace breakpoint source paths fail closed!
+    mgr.launch(
+        oms_session,
+        DapLaunchRequest {
+            dap_session_id: Some("valid-1".to_owned()),
+            adapter_name: "mock".to_owned(),
+            adapter_program: mock_dap_adapter_bin(),
+            adapter_args: Vec::new(),
+            program: "good_app".to_owned(),
+            program_args: Vec::new(),
+            cwd: None,
+            stop_on_entry: true,
+            accepts_directory_program: false,
+            principal: None,
+        },
+    )
+    .await
+    .expect("valid launch");
+
+    for bad_bp_file in ["/etc/passwd", "../escape.c", "~/.gdbinit", "symlink_escape_bin"] {
+        let err = mgr
+            .set_breakpoint(oms_session, Some("valid-1"), bad_bp_file, 10, None, None)
+            .await
+            .expect_err(&format!("breakpoint file `{bad_bp_file}` must fail closed"));
+        assert!(matches!(err, DapError::OutsideWorkspace { .. }));
+    }
+
+    mgr.shutdown_all().await;
+}
+
+// ============================================================================
+// TEST 4: Multi-Session Registry, Cross-Session Isolation, & Bounded Output Ring
+// ============================================================================
+
+#[tokio::test]
+async fn test_4_multi_session_registry_bounded_output_ring_and_cross_session_isolation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app_a"), b"bin").unwrap();
+    std::fs::write(tmp.path().join("app_b"), b"bin").unwrap();
+
+    let mut cfg = DapClientConfig::for_workspace(tmp.path());
+    cfg.max_output_bytes = 512; // Small 512-byte ring cap to verify eviction & truncation!
+
+    let mgr = DapSessionManager::new(tmp.path(), cfg, DapExecutionMode::CleanEnvProcess).unwrap();
+
+    let owner_1 = SessionId::new(100);
+    let owner_2 = SessionId::new(200);
+
+    // Launch two concurrent debug sessions for owner_1 + one for owner_2.
+    mgr.launch(
+        owner_1,
+        DapLaunchRequest {
+            dap_session_id: Some("sess-alpha".to_owned()),
+            adapter_name: "mock".to_owned(),
+            adapter_program: mock_dap_adapter_bin(),
+            adapter_args: Vec::new(),
+            program: "app_a".to_owned(),
+            program_args: Vec::new(),
+            cwd: None,
+            stop_on_entry: true,
+            accepts_directory_program: false,
+            principal: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    mgr.launch(
+        owner_1,
+        DapLaunchRequest {
+            dap_session_id: Some("sess-beta".to_owned()),
+            adapter_name: "mock".to_owned(),
+            adapter_program: mock_dap_adapter_bin(),
+            adapter_args: Vec::new(),
+            program: "app_b".to_owned(),
+            program_args: Vec::new(),
+            cwd: None,
+            stop_on_entry: true,
+            accepts_directory_program: false,
+            principal: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(mgr.list_sessions(owner_1).await.len(), 2);
+    assert!(mgr.list_sessions(owner_2).await.is_empty());
+
+    // Cross-OMS-session access to `sess-alpha` from `owner_2` MUST fail closed!
+    let cross_err = mgr
+        .threads(owner_2, Some("sess-alpha"))
+        .await
+        .expect_err("cross-session access must fail closed");
+    assert!(matches!(cross_err, DapError::SessionMismatch { .. }));
+
+    // Trigger 2,560 bytes of output on `sess-alpha` and verify 512-byte ring cap!
+    mgr.evaluate(
+        owner_1,
+        Some("sess-alpha"),
+        "emit_flood_output",
+        DapEvaluateContext::Repl,
+        None,
+    )
+    .await
+    .expect("trigger flood output");
+
+    let (snap_alpha, out_alpha, truncated_alpha) = mgr
+        .output(owner_1, Some("sess-alpha"))
+        .await
+        .expect("read bounded output");
+    assert!(truncated_alpha, "ring buffer must report truncated=true");
+    assert!(
+        out_alpha.len() <= 512,
+        "buffered output length ({}) must be <= 512",
+        out_alpha.len()
+    );
+    assert!(snap_alpha.output_bytes >= 2560);
+
+    // `sess-beta` output remains untouched!
+    let (_, _, truncated_beta) = mgr.output(owner_1, Some("sess-beta")).await.unwrap();
+    assert!(!truncated_beta);
+
+    mgr.shutdown_all().await;
+}
+
+// ============================================================================
+// TEST 5: DAP `Content-Length` Oversize Frame Rejected Pre-Allocation
+// ============================================================================
+
+#[tokio::test]
+async fn test_5_dap_oversize_content_length_frame_rejected_pre_allocation() {
+    let huge_dap = b"Content-Length: 1099511627776\r\n\r\n{\"seq\":1,\"type\":\"event\",\"event\":\"output\"}";
+    let mut reader = BufReader::new(&huge_dap[..]);
+    let err = read_dap_frame(&mut reader, 16 * 1024, 16 * 1024 * 1024)
+        .await
+        .expect_err("1 TiB Content-Length header must fail closed before allocation");
+    assert!(matches!(
+        err,
+        DapError::FrameTooLarge {
+            content_length: 1_099_511_627_776,
+            max_frame_bytes: 16_777_216
+        }
+    ));
+}
+
+// ============================================================================
+// TEST 6: Transitive Adapter Capability Attenuation & Revocation `kill_tree`
+// ============================================================================
+
+#[tokio::test]
+async fn test_6_transitive_adapter_attenuation_and_parent_revocation_kills_adapter() {
+    let oms_session = SessionId::new(66);
+    let scope = ResourceScope::Single(88);
+    let auth_domain = AuthorizationDomain::new("dap-revoke-test-6").unwrap();
+
+    // Parent lacking `process_spawn` cannot delegate to a DAP adapter!
+    let mut parent_no_spawn = full_debug_parent_caps(scope);
+    parent_no_spawn.flags.process_spawn = false;
+    let err = DapAdapterPrincipal::attenuate(
+        "escalating-dap",
+        oms_session,
+        auth_domain.clone(),
+        parent_no_spawn,
+        full_debug_parent_caps(scope),
+    )
+    .expect_err("ungranted ProcessSpawn must fail closed");
+    assert!(matches!(err, DapError::AuthorityAmplification { .. }));
+
+    // Live confined spawn + `revoke_parent()` kills adapter immediately!
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").unwrap();
+
+    let principal = Arc::new(
+        DapAdapterPrincipal::attenuate(
+            "revocable-dap",
+            oms_session,
+            auth_domain,
+            full_debug_parent_caps(scope),
+            full_debug_parent_caps(scope),
+        )
+        .unwrap(),
+    );
+
+    let mgr = DapSessionManager::new(
+        tmp.path(),
+        DapClientConfig::for_workspace(tmp.path()),
+        DapExecutionMode::OsConfined,
+    )
+    .unwrap();
+
+    mgr.launch(
+        oms_session,
+        DapLaunchRequest {
+            dap_session_id: Some("rev-1".to_owned()),
+            adapter_name: "mock".to_owned(),
+            adapter_program: mock_dap_adapter_bin(),
+            adapter_args: Vec::new(),
+            program: "app".to_owned(),
+            program_args: Vec::new(),
+            cwd: None,
+            stop_on_entry: true,
+            accepts_directory_program: false,
+            principal: Some(Arc::clone(&principal)),
+        },
+    )
+    .await
+    .expect("launch confined session");
+
+    let pid = mgr
+        .adapter_pid(oms_session, Some("rev-1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Path::new(&format!("/proc/{pid}/status")).exists());
+
+    let statuses = principal.revoke_parent().await.expect("revoke_parent");
+    assert_eq!(statuses.len(), 1);
+    assert!(wait_until_pid_gone(pid).await);
+
+    let err_after = mgr
+        .threads(oms_session, Some("rev-1"))
+        .await
+        .expect_err("DAP requests after parent revocation must fail closed");
+    assert!(matches!(err_after, DapError::Revoked { .. }));
+}
+
+// ============================================================================
+// TEST 7: Manifest Validation & Zero-Capability Confined `oms-store` Handshake
+// ============================================================================
+
+#[tokio::test]
+async fn test_7_manifest_validation_and_zero_cap_confined_store_handshake() {
+    let manifest = ModuleManifest::from_toml_str(module_manifest_toml())
+        .expect("oms-module.toml must parse and validate");
+    assert_eq!(manifest.module_id, ModuleId::new(MODULE_ID).unwrap());
+    assert_eq!(manifest.publisher_id, PublisherId::new("oms-dev").unwrap());
+    assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
+    assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
+    assert_eq!(manifest.interfaces.len(), 1);
+    assert_eq!(manifest.interfaces[0].slot, ContractSlot::Tool);
+
+    let roundtrip = manifest.to_toml_string().expect("serialize manifest");
+    assert_eq!(
+        manifest,
+        ModuleManifest::from_toml_str(&roundtrip).expect("reparse manifest")
+    );
+
+    // Exact `oms-store` Step 7 zero-FS Landlock + seccomp handshake smoke test!
+    let policy = ConfinementPolicy::new(dap_rpc_server_bin(), "oms-store-smoke:oms/tool-dap")
+        .with_allow_network(false)
+        .with_allow_subprocess(false);
+    assert!(policy.read_only_paths.is_empty());
+    assert!(policy.read_write_paths.is_empty());
+
+    let mut child =
+        spawn_confined(&policy, std::iter::empty::<&str>()).expect("spawn confined oms-tool-dap");
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms-store-smoke-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+
+    let client = RpcToolClient::from_child(
+        child.inner_mut(),
+        ConnectionEpoch::initial(),
+        host_info,
+        Arc::new(NoopHostProxy),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .expect("confined zero-FS Protobuf RPC handshake must succeed");
+
+    assert_eq!(client.peer_info().module_id, MODULE_ID);
+    let tools = client.list_tools().await.expect("tool.list must succeed");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].tool_id, DAP_TOOL_ID);
+    assert_eq!(tools[0].scheduling_class, SchedulingClass::Exec);
+    assert_eq!(tools[0].mount_mode, MountMode::LazyXdev);
+    assert_eq!(tools[0].speculation_class, SpeculationClass::None);
+
+    client.shutdown();
+    drop(client);
+    let _ = child.kill_tree().await;
+}
+
+// ============================================================================
+// TEST 8: Protobuf RPC Stdio Server End-to-End Debug Session Round-Trip
+// ============================================================================
+
+#[tokio::test]
+async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("target_app"), b"bin").unwrap();
+
+    let mut child = tokio::process::Command::new(dap_rpc_server_bin())
+        .arg("--handshake")
+        .arg("--connection-epoch=7")
+        .arg("--workspace-dir")
+        .arg(tmp.path())
+        .arg("--adapter-name=mock-dap")
+        .arg("--adapter-bin")
+        .arg(mock_dap_adapter_bin())
+        .arg("--confined")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn oms-tool-dap RPC binary");
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms-dap-rpc-test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+
+    let client = RpcToolClient::from_child(
+        &mut child,
+        ConnectionEpoch::new(7),
+        host_info,
+        Arc::new(NoopHostProxy),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .expect("RpcToolClient handshake");
+
+    assert_eq!(client.peer_info().module_id, MODULE_ID);
+    let sess = SessionId::initial();
+
+    // 1. launch over Protobuf RPC
+    let launch_out = client
+        .invoke_tool(make_invocation(
+            sess,
+            1,
+            serde_json::json!({
+                "action": "launch",
+                "session_id": "rpc-dap-1",
+                "program": "target_app"
+            }),
+            Vec::new(),
+        ))
+        .await
+        .expect("RPC launch");
+    assert!(!launch_out.is_error);
+    assert_eq!(
+        launch_out.details_json["snapshot"]["sessionId"],
+        "rpc-dap-1"
+    );
+
+    // 2. set_breakpoint over Protobuf RPC
+    let bp_out = client
+        .invoke_tool(make_invocation(
+            sess,
+            2,
+            serde_json::json!({
+                "action": "set_breakpoint",
+                "file": "src/main.rs",
+                "line": 12
+            }),
+            Vec::new(),
+        ))
+        .await
+        .expect("RPC set_breakpoint");
+    assert!(!bp_out.is_error);
+    assert_eq!(bp_out.details_json["breakpoints"][0]["verified"], true);
+
+    // 3. continue -> stops on breakpoint
+    let cont_out = client
+        .invoke_tool(make_invocation(
+            sess,
+            3,
+            serde_json::json!({ "action": "continue" }),
+            Vec::new(),
+        ))
+        .await
+        .expect("RPC continue");
+    assert_eq!(cont_out.details_json["state"], "stopped");
+
+    // 4. stack_trace & variables over Protobuf RPC
+    let st_out = client
+        .invoke_tool(make_invocation(
+            sess,
+            4,
+            serde_json::json!({ "action": "stack_trace" }),
+            Vec::new(),
+        ))
+        .await
+        .expect("RPC stack_trace");
+    assert!(matches!(
+        &st_out.content_blocks[0],
+        ContentBlock::Text { text } if text.contains("compute_target")
+    ));
+
+    let var_out = client
+        .invoke_tool(make_invocation(
+            sess,
+            5,
+            serde_json::json!({
+                "action": "variables",
+                "variable_ref": 200
+            }),
+            Vec::new(),
+        ))
+        .await
+        .expect("RPC variables");
+    assert!(matches!(
+        &var_out.content_blocks[0],
+        ContentBlock::Text { text } if text.contains("counter = 42")
+    ));
+
+    // 5. Outside-workspace launch over Protobuf RPC fails closed with CapabilityDenied!
+    let escape_err = client
+        .invoke_tool(make_invocation(
+            sess,
+            6,
+            serde_json::json!({
+                "action": "launch",
+                "program": "/etc/passwd"
+            }),
+            Vec::new(),
+        ))
+        .await
+        .expect_err("outside-workspace program over RPC must fail closed");
+    assert!(matches!(escape_err, SdkError::CapabilityDenied(_)));
+
+    // 6. disconnect over Protobuf RPC
+    let disc_out = client
+        .invoke_tool(make_invocation(
+            sess,
+            7,
+            serde_json::json!({ "action": "disconnect" }),
+            Vec::new(),
+        ))
+        .await
+        .expect("RPC disconnect");
+    assert!(!disc_out.is_error);
+
+    client.shutdown();
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("oms-tool-dap exits promptly")
+        .expect("wait child");
+    assert!(status.success());
+}

@@ -1,0 +1,32 @@
+[package]
+name = "oms-tool-dap"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+description = "Confined Debug Adapter Protocol (DAP) multi-session manager and Protobuf stdio RPC tool with action approval classifier for OMS v2 (RFC-0001 Phase 3)"
+
+[[bin]]
+name = "oms-tool-dap"
+path = "src/main.rs"
+
+[[bin]]
+name = "oms_mock_dap_adapter"
+path = "src/bin/oms_mock_dap_adapter.rs"
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+oms-confinement = { path = "../oms-engine/crates/oms-confinement" }
+oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-kernel = { path = "../oms-engine/crates/oms-kernel" }
+oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
+oms-wire = { path = "../oms-contracts/crates/oms-wire" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+semver = "1"
+tempfile = "3"
