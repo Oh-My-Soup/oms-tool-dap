@@ -1104,3 +1104,132 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
         .expect("wait child");
     assert!(status.success());
 }
+
+// ============================================================================
+// Security Regression Tests (C3, H10, M2)
+// ============================================================================
+
+#[test]
+fn c3_dap_workspace_root_rejects_dangling_symlink_and_lazy_canonicalizes_root() {
+    use oms_tool_dap::DapWorkspaceRoot;
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws_path = tmp.path().join("future_ws");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("create outside");
+
+    // Construct DapWorkspaceRoot BEFORE `ws_path` exists on disk -> canonical_root is None
+    let ws = DapWorkspaceRoot::new(&ws_path).expect("DapWorkspaceRoot::new before dir creation");
+    std::fs::create_dir_all(&ws_path).expect("create future_ws");
+
+    // 1. Existing outside symlink caught via lazy re-canonicalization
+    let outside_bin = outside.join("evil_bin");
+    std::fs::write(&outside_bin, "bin").expect("write outside_bin");
+    symlink(&outside_bin, ws_path.join("escape_bin")).expect("symlink outside");
+    assert!(
+        matches!(
+            ws.resolve_contained_path("escape_bin"),
+            Err(DapError::OutsideWorkspace { .. })
+        ),
+        "symlink escape must be blocked after lazy root canonicalization"
+    );
+
+    // 2. Dangling symlink pointing outside workspace MUST fail closed!
+    symlink(outside.join("missing_target"), ws_path.join("dangling_bin"))
+        .expect("dangling symlink");
+    assert!(
+        matches!(
+            ws.resolve_contained_path("dangling_bin"),
+            Err(DapError::OutsideWorkspace { .. })
+        ),
+        "dangling symlink must fail closed in DapWorkspaceRoot::resolve_contained_path"
+    );
+}
+
+#[tokio::test]
+async fn h10_attach_rejects_pid_zero_port_zero_and_unsafe_host_fail_closed() {
+    use oms_tool_dap::{DapAttachRequest, DapClientConfig, DapExecutionMode, DapSessionManager};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mgr = DapSessionManager::new(
+        tmp.path(),
+        DapClientConfig::for_workspace(tmp.path()),
+        DapExecutionMode::CleanEnvProcess,
+    )
+    .expect("manager");
+    let caller = SessionId::new(900);
+
+    // 1. pid == Some(0) rejected fail-closed before spawning adapter
+    let err_pid0 = mgr
+        .attach(
+            caller,
+            DapAttachRequest {
+                dap_session_id: None,
+                adapter_name: "mock".to_owned(),
+                adapter_program: mock_dap_adapter_bin(),
+                adapter_args: Vec::new(),
+                pid: Some(0),
+                host: None,
+                port: None,
+                cwd: None,
+                principal: None,
+            },
+        )
+        .await
+        .expect_err("attach(pid=0) MUST fail closed");
+    assert!(matches!(err_pid0, DapError::InvalidArgument(_)));
+
+    // 2. port == Some(0) rejected fail-closed before spawning adapter
+    let err_port0 = mgr
+        .attach(
+            caller,
+            DapAttachRequest {
+                dap_session_id: None,
+                adapter_name: "mock".to_owned(),
+                adapter_program: mock_dap_adapter_bin(),
+                adapter_args: Vec::new(),
+                pid: None,
+                host: Some("127.0.0.1".to_owned()),
+                port: Some(0),
+                cwd: None,
+                principal: None,
+            },
+        )
+        .await
+        .expect_err("attach(port=0) MUST fail closed");
+    assert!(matches!(err_port0, DapError::InvalidArgument(_)));
+
+    // 3. Empty, whitespace, leading-dash, and shell-metachar host strings rejected fail-closed
+    for bad_host in [
+        "",
+        "   ",
+        " 127.0.0.1",
+        "127.0.0.1 --evil",
+        "-oProxyCommand=id",
+        "127.0.0.1;id",
+        "host\nnewline",
+    ] {
+        let err_host = mgr
+            .attach(
+                caller,
+                DapAttachRequest {
+                    dap_session_id: None,
+                    adapter_name: "mock".to_owned(),
+                    adapter_program: mock_dap_adapter_bin(),
+                    adapter_args: Vec::new(),
+                    pid: None,
+                    host: Some(bad_host.to_owned()),
+                    port: Some(9229),
+                    cwd: None,
+                    principal: None,
+                },
+            )
+            .await
+            .expect_err(&format!("unsafe attach host `{bad_host:?}` MUST fail closed"));
+        assert!(
+            matches!(err_host, DapError::InvalidArgument(_)),
+            "expected InvalidArgument for host `{bad_host:?}`, got {err_host:?}"
+        );
+    }
+}

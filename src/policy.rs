@@ -573,9 +573,16 @@ impl DapWorkspaceRoot {
         &self.lexical_root
     }
 
+    fn effective_canonical_root(&self) -> Option<PathBuf> {
+        self.canonical_root
+            .clone()
+            .or_else(|| std::fs::canonicalize(&self.lexical_root).ok())
+    }
+
     /// Resolve a relative or absolute path (for `launch.program`, `cwd`, or breakpoint `file`)
     /// strictly inside `workspace_root`, rejecting `..`, `~`, NUL bytes, backslashes,
-    /// outside-workspace absolute paths (`/etc/passwd`), and symlinks escaping the workspace.
+    /// outside-workspace absolute paths (`/etc/passwd`), and symlinks (including dangling symlinks)
+    /// escaping the workspace.
     pub fn resolve_contained_path(&self, raw: &str) -> Result<PathBuf, DapError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -604,11 +611,13 @@ impl DapWorkspaceRoot {
             self.lexical_root.join(rel)
         };
 
+        let canon_root = self.effective_canonical_root();
+
         let (effective_root, effective_path) = if candidate.starts_with(&self.lexical_root) {
             (&self.lexical_root, candidate)
-        } else if let Some(ref canon_root) = self.canonical_root {
-            if candidate.starts_with(canon_root) {
-                (canon_root, candidate)
+        } else if let Some(ref cr) = canon_root {
+            if candidate.starts_with(cr) {
+                (cr, candidate)
             } else {
                 return Err(DapError::OutsideWorkspace {
                     target: raw.to_owned(),
@@ -630,8 +639,8 @@ impl DapWorkspaceRoot {
             });
         };
 
-        if let Some(ref canon_root) = self.canonical_root {
-            verify_no_symlink_escape(&effective_path, canon_root, raw)?;
+        if let Some(ref cr) = canon_root {
+            verify_no_symlink_escape(&effective_path, effective_root, cr, raw)?;
         }
 
         let rel = effective_path
@@ -719,27 +728,46 @@ fn normalize_rel_no_parent(path: &Path, label: &str) -> Result<PathBuf, DapError
 
 fn verify_no_symlink_escape(
     candidate: &Path,
+    effective_root: &Path,
     canonical_root: &Path,
     label: &str,
 ) -> Result<(), DapError> {
     let mut cursor: Option<&Path> = Some(candidate);
     while let Some(p) = cursor {
-        if p.exists() {
-            let canon = std::fs::canonicalize(p).map_err(|e| DapError::OutsideWorkspace {
-                target: label.to_owned(),
-                reason: format!("failed canonicalizing `{}`: {e}", p.display()),
-            })?;
-            if !canon.starts_with(canonical_root) {
+        if p == effective_root || p == canonical_root {
+            break;
+        }
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                let canon = std::fs::canonicalize(p).map_err(|e| {
+                    let kind = if meta.file_type().is_symlink() {
+                        "dangling or unresolvable symlink"
+                    } else {
+                        "failed canonicalizing path"
+                    };
+                    DapError::OutsideWorkspace {
+                        target: label.to_owned(),
+                        reason: format!("{kind} `{}`: {e}", p.display()),
+                    }
+                })?;
+                if !canon.starts_with(canonical_root) {
+                    return Err(DapError::OutsideWorkspace {
+                        target: label.to_owned(),
+                        reason: format!(
+                            "symlink escapes workspace root (`{}` -> `{}`)",
+                            p.display(),
+                            canon.display()
+                        ),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
                 return Err(DapError::OutsideWorkspace {
                     target: label.to_owned(),
-                    reason: format!(
-                        "symlink escapes workspace root (`{}` -> `{}`)",
-                        p.display(),
-                        canon.display()
-                    ),
+                    reason: format!("failed inspecting path `{}`: {err}", p.display()),
                 });
             }
-            return Ok(());
         }
         cursor = p.parent();
     }

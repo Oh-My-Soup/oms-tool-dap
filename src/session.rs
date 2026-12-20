@@ -390,6 +390,19 @@ impl DapSessionManager {
                 "attach requires `pid` or `port`".to_owned(),
             ));
         }
+        if req.pid == Some(0) {
+            return Err(DapError::InvalidArgument(
+                "attach `pid` must be >= 1 (`pid=0` is forbidden)".to_owned(),
+            ));
+        }
+        if req.port == Some(0) {
+            return Err(DapError::InvalidArgument(
+                "attach `port` must be >= 1 (`port=0` is forbidden)".to_owned(),
+            ));
+        }
+        if let Some(ref raw_host) = req.host {
+            validate_attach_host(raw_host)?;
+        }
         let resolved_cwd = match req.cwd.as_deref() {
             Some(raw_cwd) => self.workspace.resolve_contained_path(raw_cwd)?,
             None => self.workspace.as_path().to_path_buf(),
@@ -1160,4 +1173,31 @@ impl DapSessionManager {
             let _ = s.client.disconnect_and_kill(true).await;
         }
     }
+}
+
+fn validate_attach_host(raw: &str) -> Result<(), DapError> {
+    if raw.is_empty() || raw.len() > 255 {
+        return Err(DapError::InvalidArgument(
+            "attach `host` must be 1..=255 characters".to_owned(),
+        ));
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(DapError::InvalidArgument(
+            "attach `host` must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    if raw.starts_with('-') {
+        return Err(DapError::InvalidArgument(
+            "attach `host` must not start with `-`".to_owned(),
+        ));
+    }
+    if !raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+    {
+        return Err(DapError::InvalidArgument(format!(
+            "attach `host` `{raw}` contains forbidden characters"
+        )));
+    }
+    Ok(())
 }

@@ -222,6 +222,7 @@ enum SupervisedAdapterProcess {
     Confined(Arc<Mutex<Option<ConfinedChild>>>),
     CleanEnv {
         child: Mutex<Option<tokio::process::Child>>,
+        pgid: Option<u32>,
     },
 }
 
@@ -352,6 +353,7 @@ impl DapClient {
             pid,
             SupervisedAdapterProcess::CleanEnv {
                 child: Mutex::new(Some(child)),
+                pgid: pid,
             },
         ))
     }
@@ -618,8 +620,11 @@ impl DapClient {
                         .map_err(|e| DapError::Io(format!("ConfinedChild::kill_tree failed: {e}")))?;
                 }
             }
-            SupervisedAdapterProcess::CleanEnv { child } => {
+            SupervisedAdapterProcess::CleanEnv { child, pgid } => {
                 if let Some(mut c) = child.lock().await.take() {
+                    if let Some(group_id) = *pgid {
+                        signal_process_group_kill(group_id);
+                    }
                     let _ = c.kill().await;
                     let _ = c.wait().await;
                 }
@@ -635,10 +640,22 @@ impl DapClient {
 
 impl Drop for DapClient {
     fn drop(&mut self) {
-        if let SupervisedAdapterProcess::Confined(ref slot) = self.process {
-            if let Ok(mut guard) = slot.try_lock() {
-                if let Some(ref mut child) = *guard {
-                    let _ = child.start_kill_tree();
+        match self.process {
+            SupervisedAdapterProcess::Confined(ref slot) => {
+                if let Ok(mut guard) = slot.try_lock() {
+                    if let Some(ref mut child) = *guard {
+                        let _ = child.start_kill_tree();
+                    }
+                }
+            }
+            SupervisedAdapterProcess::CleanEnv { ref child, pgid } => {
+                if let Ok(mut guard) = child.try_lock() {
+                    if let Some(ref mut c) = *guard {
+                        if let Some(group_id) = pgid {
+                            signal_process_group_kill(group_id);
+                        }
+                        let _ = c.start_kill();
+                    }
                 }
             }
         }
@@ -646,6 +663,25 @@ impl Drop for DapClient {
             if let Some(handle) = guard.take() {
                 handle.abort();
             }
+        }
+    }
+}
+
+fn signal_process_group_kill(pgid: u32) {
+    if pgid == 0 {
+        return;
+    }
+    let target = format!("-{pgid}");
+    for bin in ["/usr/bin/kill", "/bin/kill", "kill"] {
+        if std::process::Command::new(bin)
+            .args(["-s", "KILL", "--", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+        {
+            return;
         }
     }
 }
