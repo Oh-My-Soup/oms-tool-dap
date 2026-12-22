@@ -1194,12 +1194,12 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
 }
 
 // ============================================================================
-// Security Regression Tests (C3, H10, M2)
+// Paths, links and attach targets that are refused
 // ============================================================================
 
 #[cfg(unix)] // Making a link needs a privilege on Windows.
 #[test]
-fn c3_dap_workspace_root_rejects_dangling_symlink_and_lazy_canonicalizes_root() {
+fn dap_workspace_root_rejects_dangling_symlink_and_lazy_canonicalizes_root() {
     use std::os::unix::fs::symlink;
 
     use oms_tool_dap::DapWorkspaceRoot;
@@ -1238,7 +1238,7 @@ fn c3_dap_workspace_root_rejects_dangling_symlink_and_lazy_canonicalizes_root() 
 }
 
 #[tokio::test]
-async fn h10_attach_rejects_pid_zero_port_zero_and_unsafe_host_fail_closed() {
+async fn attach_rejects_pid_zero_port_zero_and_unsafe_host_fail_closed() {
     use oms_tool_dap::{DapAttachRequest, DapClientConfig, DapExecutionMode, DapSessionManager};
 
     let tmp = tempfile::tempdir().expect("tempdir");
