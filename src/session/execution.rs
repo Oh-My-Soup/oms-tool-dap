@@ -74,7 +74,9 @@ impl DapSessionManager {
             .with_runtime(|rt| (thread_id.or(rt.thread_id).unwrap_or(1), rt.stop_epoch))
             .await;
 
-        sess.client.set_status(DapSessionStatus::Running).await;
+        sess.client
+            .update_runtime(|runtime| runtime.status = DapSessionStatus::Running)
+            .await;
         sess.client
             .send_request(dap_command, Some(json!({ "threadId": tid })), None)
             .await?;
@@ -82,7 +84,7 @@ impl DapSessionManager {
         let (state, timed_out) = sess
             .client
             .wait_for_stop_or_terminate(pre_epoch, wait_timeout)
-            .await?;
+            .await;
 
         Ok(DapContinueOutcome {
             snapshot: sess.summary().await,
@@ -108,10 +110,9 @@ impl DapSessionManager {
         sess.client
             .send_request("pause", Some(json!({ "threadId": tid })), None)
             .await?;
-        let _ = sess
-            .client
+        sess.client
             .wait_for_stop_or_terminate(pre_epoch, wait_timeout)
-            .await?;
+            .await;
         Ok(sess.summary().await)
     }
 }

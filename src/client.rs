@@ -3,15 +3,18 @@
 //! `output`, `terminated`, `breakpoint`), bounded output ring buffer, and process tree
 //! subprocess cleanup on `disconnect` / `Drop`.
 
+mod connection;
+#[cfg(test)]
+pub(crate) mod fake_adapter;
 mod runtime_state;
 
 use std::{
-    collections::HashMap,
     ffi::OsStr,
+    io,
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -21,18 +24,15 @@ use oms_confinement::{
     default_search_path, spawn_clean_env, spawn_confined_with_stdio,
 };
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, BufReader},
-    sync::{Mutex, Notify, oneshot},
-};
+#[cfg(test)]
+use tokio::io::AsyncWrite;
+use tokio::{io::AsyncRead, sync::Mutex, task::AbortHandle};
 
+use self::connection::{BoxAsyncWrite, Connection, ConnectionFault, PendingAnswer};
 pub use self::runtime_state::LiveDapRuntimeState;
 use crate::{
     error::DapError,
-    framing::{
-        DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, DapWireMessage, read_dap_frame,
-        write_dap_frame,
-    },
+    framing::{DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES},
     policy::DapAdapterPrincipal,
     types::{
         DEFAULT_MAX_BUFFERED_EVENTS, DEFAULT_MAX_OUTPUT_BYTES, DapBufferedEvent, DapCapabilities,
@@ -42,6 +42,9 @@ use crate::{
 
 /// Default per-request DAP command timeout (15 seconds).
 pub const DEFAULT_DAP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long an adapter may take to end the debugged program before it is killed.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// Sanitized non-interactive environment allowlist passed to spawned debug adapters.
 pub fn default_sanitized_dap_env(workspace_dir: &Path) -> Vec<(String, String)> {
@@ -81,55 +84,6 @@ impl DapClientConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-enum LatchedDapFault {
-    FrameTooLarge {
-        content_length: u64,
-        max_frame_bytes: usize,
-    },
-    HeaderTooLarge {
-        max_header_bytes: usize,
-    },
-    Framing(String),
-    Closed(String),
-}
-
-impl LatchedDapFault {
-    fn to_error(&self) -> DapError {
-        match self {
-            Self::FrameTooLarge {
-                content_length,
-                max_frame_bytes,
-            } => DapError::FrameTooLarge {
-                content_length: *content_length,
-                max_frame_bytes: *max_frame_bytes,
-            },
-            Self::HeaderTooLarge { max_header_bytes } => DapError::HeaderTooLarge {
-                max_header_bytes: *max_header_bytes,
-            },
-            Self::Framing(msg) => DapError::Framing(msg.clone()),
-            Self::Closed(msg) => DapError::TransportClosed(msg.clone()),
-        }
-    }
-
-    fn from_error(err: &DapError) -> Self {
-        match err {
-            DapError::FrameTooLarge {
-                content_length,
-                max_frame_bytes,
-            } => Self::FrameTooLarge {
-                content_length: *content_length,
-                max_frame_bytes: *max_frame_bytes,
-            },
-            DapError::HeaderTooLarge { max_header_bytes } => Self::HeaderTooLarge {
-                max_header_bytes: *max_header_bytes,
-            },
-            DapError::Framing(msg) => Self::Framing(msg.clone()),
-            other => Self::Closed(other.to_string()),
-        }
-    }
-}
-
 /// Nobody reads the error stream of the adapter. A pipe would fill up and block it.
 const ADAPTER_STDIO: StdioConfig = StdioConfig::Custom {
     stdin: StdioMode::Piped,
@@ -146,28 +100,18 @@ enum SupervisedAdapterProcess {
     FailingKill,
 }
 
-type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
-
-struct SharedDapState {
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, DapError>>>>,
-    runtime: Mutex<LiveDapRuntimeState>,
-    event_notify: Notify,
-    latched_fault: Mutex<Option<LatchedDapFault>>,
-    next_seq: AtomicU64,
-}
-
 /// Async `Content-Length` DAP wire multiplexer driving one debug adapter subprocess.
 pub struct DapClient {
     adapter_name: String,
     principal: Option<Arc<DapAdapterPrincipal>>,
     config: DapClientConfig,
-    writer: Arc<Mutex<Option<BoxAsyncWrite>>>,
-    shared: Arc<SharedDapState>,
+    connection: Arc<Connection>,
     capabilities: Mutex<DapCapabilities>,
     disposed: AtomicBool,
     pid: Option<u32>,
     process: SupervisedAdapterProcess,
-    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Runs [`Connection::run`].
+    connection_task: AbortHandle,
 }
 
 impl DapClient {
@@ -284,60 +228,56 @@ impl DapClient {
     where
         R: AsyncRead + Unpin + Send + 'static,
     {
-        let writer_arc = Arc::new(Mutex::new(Some(writer)));
-        let shared = Arc::new(SharedDapState {
-            pending: Mutex::new(HashMap::new()),
-            runtime: Mutex::new(LiveDapRuntimeState::new(
-                config.max_output_bytes,
-                config.max_buffered_events,
-            )),
-            event_notify: Notify::new(),
-            latched_fault: Mutex::new(None),
-            next_seq: AtomicU64::new(1),
-        });
-
-        let reader_shared = Arc::clone(&shared);
-        let reader_writer = Arc::clone(&writer_arc);
-        let max_header = config.max_header_bytes;
-        let max_frame = config.max_frame_bytes;
-
-        let handle = tokio::spawn(async move {
-            run_dap_reader_loop(reader, reader_writer, reader_shared, max_header, max_frame).await;
-        });
+        let runtime = LiveDapRuntimeState::new(config.max_output_bytes, config.max_buffered_events);
+        let connection = Arc::new(Connection::new(writer, config.max_frame_bytes, runtime));
+        let running = Arc::clone(&connection).run(reader, config.max_header_bytes);
+        let connection_task = tokio::spawn(running).abort_handle();
 
         Self {
             adapter_name,
             principal,
             config,
-            writer: writer_arc,
-            shared,
+            connection,
             capabilities: Mutex::new(DapCapabilities::default()),
             disposed: AtomicBool::new(false),
             pid,
             process,
-            reader_task: Mutex::new(Some(handle)),
+            connection_task,
         }
     }
 
     /// A client with no adapter behind it, whose kill either succeeds or always fails.
     #[cfg(test)]
     pub(crate) fn without_adapter(kill_fails: bool) -> Self {
-        let client = Self::from_parts(
-            "fake".to_owned(),
-            None,
-            DapClientConfig::for_workspace(Path::new("/")),
-            Box::new(tokio::io::sink()),
+        let mut client = Self::over_streams(
+            tokio::io::sink(),
             tokio::io::empty(),
-            None,
-            if kill_fails {
-                SupervisedAdapterProcess::FailingKill
-            } else {
-                SupervisedAdapterProcess::Confined(Arc::new(Mutex::new(None)))
-            },
+            DapClientConfig::for_workspace(Path::new("/")),
         );
+        if kill_fails {
+            client.process = SupervisedAdapterProcess::FailingKill;
+        }
         // Nothing would answer the `disconnect` request, so skip its timeout.
         client.disposed.store(true, Ordering::SeqCst);
         client
+    }
+
+    /// A client of an adapter that the test plays itself.
+    #[cfg(test)]
+    pub(crate) fn over_streams(
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+        reader: impl AsyncRead + Unpin + Send + 'static,
+        config: DapClientConfig,
+    ) -> Self {
+        Self::from_parts(
+            "fake".to_owned(),
+            None,
+            config,
+            Box::new(writer),
+            reader,
+            None,
+            SupervisedAdapterProcess::Confined(Arc::new(Mutex::new(None))),
+        )
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -360,23 +300,21 @@ impl DapClient {
     where
         F: FnOnce(&LiveDapRuntimeState) -> T,
     {
-        let guard = self.shared.runtime.lock().await;
+        let guard = self.connection.runtime.lock().await;
         read(&guard)
     }
 
-    pub async fn set_status(&self, status: DapSessionStatus) {
-        self.shared.runtime.lock().await.status = status;
+    pub(crate) async fn update_runtime<T>(
+        &self,
+        update: impl FnOnce(&mut LiveDapRuntimeState) -> T,
+    ) -> T {
+        let mut guard = self.connection.runtime.lock().await;
+        update(&mut guard)
     }
 
     pub async fn buffered_events(&self) -> Vec<DapBufferedEvent> {
-        self.shared
-            .runtime
-            .lock()
+        self.with_runtime(|runtime| runtime.events.iter().cloned().collect())
             .await
-            .events
-            .iter()
-            .cloned()
-            .collect()
     }
 
     fn check_active(&self) -> Result<(), DapError> {
@@ -396,93 +334,32 @@ impl DapClient {
         matches!(self.process, SupervisedAdapterProcess::CleanEnv(_))
     }
 
-    async fn check_latched_fault(&self) -> Result<(), DapError> {
-        if let Some(ref fault) = *self.shared.latched_fault.lock().await {
-            return Err(fault.to_error());
-        }
-        Ok(())
-    }
-
     /// Send a DAP `request` (`seq`, `type: "request"`, `command`, `arguments`) and await its
     /// correlated `response` (`request_seq == seq`).
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "request timeouts are far below u64::MAX milliseconds; only reported in the error"
-    )]
     pub async fn send_request(
         &self,
         command: &str,
         arguments: Option<Value>,
         timeout_override: Option<Duration>,
     ) -> Result<Value, DapError> {
+        self.begin_request(command, arguments, timeout_override)
+            .await?
+            .wait()
+            .await
+    }
+
+    /// Send a request without waiting for its answer.
+    pub(crate) async fn begin_request(
+        &self,
+        command: &str,
+        arguments: Option<Value>,
+        timeout_override: Option<Duration>,
+    ) -> Result<PendingAnswer, DapError> {
         self.check_active()?;
-        self.check_latched_fault().await?;
-
-        let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.shared.pending.lock().await.insert(seq, tx);
-
-        if let Some(ref fault) = *self.shared.latched_fault.lock().await {
-            self.shared.pending.lock().await.remove(&seq);
-            return Err(fault.to_error());
-        }
-
-        let req = DapWireMessage::Request {
-            seq,
-            command: command.to_owned(),
-            arguments,
-        };
         let timeout = timeout_override.unwrap_or(self.config.request_timeout);
-        let max_frame = self.config.max_frame_bytes;
-
-        let write_res = {
-            let mut guard = self.writer.lock().await;
-            match *guard {
-                Some(ref mut pipe) => {
-                    tokio::time::timeout(timeout, write_dap_frame(pipe, &req, max_frame)).await
-                }
-                None => Ok(Err(DapError::TransportClosed(
-                    "DAP stdin pipe is closed".to_owned(),
-                ))),
-            }
-        };
-
-        match write_res {
-            Err(_) => {
-                self.shared.pending.lock().await.remove(&seq);
-                return Err(DapError::Timeout {
-                    command: command.to_owned(),
-                    timeout_ms: timeout.as_millis() as u64,
-                });
-            }
-            Ok(Err(err)) => {
-                self.shared.pending.lock().await.remove(&seq);
-                // Part of the request may have arrived.
-                return Err(match err {
-                    DapError::Io(reason) => DapError::ConnectionLost(reason),
-                    other => other,
-                });
-            }
-            Ok(Ok(())) => {}
-        }
-
-        match tokio::time::timeout(timeout, rx).await {
-            // Only the adapter itself can say that the command failed.
-            Ok(Ok(Err(error))) if !matches!(error, DapError::AdapterCommandFailed { .. }) => {
-                Err(DapError::ConnectionLost(error.to_string()))
-            }
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(DapError::ConnectionLost(format!(
-                "DAP adapter closed while awaiting `{command}` response"
-            ))),
-            Err(_) => {
-                self.shared.pending.lock().await.remove(&seq);
-                Err(DapError::Timeout {
-                    command: command.to_owned(),
-                    timeout_ms: timeout.as_millis() as u64,
-                })
-            }
-        }
+        self.connection
+            .begin_request(command, arguments, timeout)
+            .await
     }
 
     /// Wait until the `initialized` event has been received from the adapter.
@@ -490,118 +367,109 @@ impl DapClient {
         clippy::cast_possible_truncation,
         reason = "wait timeouts are far below u64::MAX milliseconds; only reported in the error"
     )]
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "an elapsed wait is detected by the deadline check on the next pass"
-    )]
     pub async fn wait_for_initialized(&self, timeout: Duration) -> Result<(), DapError> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let notified = self.shared.event_notify.notified();
-            if self.shared.runtime.lock().await.initialized_seen {
-                return Ok(());
+        let initialized = async {
+            loop {
+                let changed = self.connection.changed.notified();
+                if self.with_runtime(|runtime| runtime.initialized_seen).await {
+                    return Ok(());
+                }
+                self.connection.check_open()?;
+                changed.await;
             }
-            self.check_latched_fault().await?;
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Err(DapError::Timeout {
+        };
+        tokio::time::timeout(timeout, initialized)
+            .await
+            .unwrap_or_else(|_elapsed| {
+                Err(DapError::Timeout {
                     command: "event:initialized".to_owned(),
                     timeout_ms: timeout.as_millis() as u64,
-                });
-            }
-            let _ = tokio::time::timeout(deadline - now, notified).await;
-        }
+                })
+            })
     }
 
     /// Wait until `stop_epoch > after_epoch` (i.e. a new `stopped` or `terminated` event arrives)
     /// OR the session is already `Terminated`, bounded by `timeout`.
     ///
     /// Returns `(status, timed_out)`.
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "an elapsed wait is detected by the deadline check on the next pass"
-    )]
     pub async fn wait_for_stop_or_terminate(
         &self,
         after_epoch: u64,
         timeout: Duration,
-    ) -> Result<(DapSessionStatus, bool), DapError> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let notified = self.shared.event_notify.notified();
-            {
-                let rt = self.shared.runtime.lock().await;
-                if rt.status == DapSessionStatus::Terminated {
-                    return Ok((DapSessionStatus::Terminated, false));
+    ) -> (DapSessionStatus, bool) {
+        let ended = async {
+            loop {
+                let changed = self.connection.changed.notified();
+                let (status, epoch) = self
+                    .with_runtime(|runtime| (runtime.status, runtime.stop_epoch))
+                    .await;
+                let has_stopped = status == DapSessionStatus::Stopped && epoch > after_epoch;
+                if has_stopped || status == DapSessionStatus::Terminated {
+                    return status;
                 }
-                if rt.stop_epoch > after_epoch && rt.status == DapSessionStatus::Stopped {
-                    return Ok((DapSessionStatus::Stopped, false));
-                }
+                changed.await;
             }
-            if self.shared.latched_fault.lock().await.is_some() {
-                let mut rt = self.shared.runtime.lock().await;
-                rt.status = DapSessionStatus::Terminated;
-                return Ok((DapSessionStatus::Terminated, false));
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                let status = self.shared.runtime.lock().await.status;
-                return Ok((status, true));
-            }
-            let _ = tokio::time::timeout(deadline - now, notified).await;
+        };
+        match tokio::time::timeout(timeout, ended).await {
+            Ok(status) => (status, false),
+            Err(_elapsed) => (self.with_runtime(|runtime| runtime.status).await, true),
         }
     }
 
     /// Send DAP `disconnect` (best effort), close pipes, and terminate & reap the adapter process tree.
     ///
     /// An adapter that was revoked or has closed the connection gets no request, because nothing
-    /// would answer it.
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "the disconnect request and process kill are best-effort cleanup"
-    )]
+    /// would answer it. Requests that still wait for an answer fail.
     pub async fn disconnect_and_kill(&self, terminate_debuggee: bool) -> Result<(), DapError> {
-        let can_answer = self.check_active().is_ok() && self.check_latched_fault().await.is_ok();
+        let can_answer = self.check_active().is_ok() && self.connection.check_open().is_ok();
         if !self.disposed.swap(true, Ordering::SeqCst) && can_answer {
-            let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
-            let (tx, rx) = oneshot::channel();
-            self.shared.pending.lock().await.insert(seq, tx);
-            let req = DapWireMessage::Request {
-                seq,
-                command: "disconnect".to_owned(),
-                arguments: Some(json!({
-                    "restart": false,
-                    "terminateDebuggee": terminate_debuggee,
-                })),
-            };
-            let _ = tokio::time::timeout(Duration::from_millis(800), async {
-                // The reader may have ended since the check above, and then answers nothing.
-                if self.check_latched_fault().await.is_err() {
-                    return;
-                }
-                if let Some(ref mut pipe) = *self.writer.lock().await {
-                    let _ = write_dap_frame(pipe, &req, self.config.max_frame_bytes).await;
-                }
-                let _ = rx.await;
+            let arguments = json!({
+                "restart": false,
+                "terminateDebuggee": terminate_debuggee,
+            });
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the adapter is killed next, whether it answers or not"
+            )]
+            let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, async {
+                self.connection
+                    .begin_request("disconnect", Some(arguments), DISCONNECT_TIMEOUT)
+                    .await?
+                    .wait()
+                    .await
             })
             .await;
-            self.shared.pending.lock().await.remove(&seq);
         }
 
-        self.shared.runtime.lock().await.status = DapSessionStatus::Terminated;
-        let _ = self.writer.lock().await.take();
+        self.connection_task.abort();
+        let killed = self.kill_adapter().await;
+        // Only now, because a write that the adapter did not read ends when the adapter does.
+        self.connection
+            .end(ConnectionFault::Closed(
+                "the debug session was disconnected".to_owned(),
+            ))
+            .await;
+        self.connection.close_writer().await;
+        killed
+    }
 
+    /// The lock of the slot is held until the adapter is gone, so that a revocation at the same time
+    /// does not report the end too early. If the kill fails, the child stays in the slot, and a
+    /// revocation or the drop of this client tries again.
+    async fn kill_adapter(&self) -> Result<(), DapError> {
         match &self.process {
             SupervisedAdapterProcess::Confined(slot) => {
-                if let Some(mut child) = slot.lock().await.take() {
-                    child.kill_tree().await.map_err(|error| {
-                        DapError::Io(format!("ConfinedChild::kill_tree failed: {error}"))
-                    })?;
+                let mut guard = slot.lock().await;
+                if let Some(child) = guard.as_mut() {
+                    child.kill_tree().await.map_err(kill_error)?;
+                    *guard = None;
                 }
             }
             SupervisedAdapterProcess::CleanEnv(slot) => {
-                if let Some(mut adapter) = slot.lock().await.take() {
-                    let _ = adapter.kill().await;
+                let mut guard = slot.lock().await;
+                if let Some(tree) = guard.as_mut() {
+                    tree.kill().await.map_err(kill_error)?;
+                    *guard = None;
                 }
             }
             #[cfg(test)]
@@ -609,12 +477,16 @@ impl DapClient {
                 return Err(DapError::Io("injected kill failure".to_owned()));
             }
         }
-
-        if let Some(handle) = self.reader_task.lock().await.take() {
-            handle.abort();
-        }
         Ok(())
     }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "signature that `map_err` needs"
+)]
+fn kill_error(error: io::Error) -> DapError {
+    DapError::Io(format!("failed to kill the DAP adapter: {error}"))
 }
 
 impl Drop for DapClient {
@@ -634,100 +506,83 @@ impl Drop for DapClient {
             #[cfg(test)]
             SupervisedAdapterProcess::FailingKill => {}
         }
-        if let Ok(mut guard) = self.reader_task.try_lock() {
-            if let Some(handle) = guard.take() {
-                handle.abort();
-            }
-        }
+        self.connection_task.abort();
     }
 }
 
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "a waiter that stopped listening or a closed adapter pipe needs no reply"
-)]
-async fn run_dap_reader_loop<R>(
-    reader: R,
-    writer: Arc<Mutex<Option<BoxAsyncWrite>>>,
-    shared: Arc<SharedDapState>,
-    max_header_bytes: usize,
-    max_frame_bytes: usize,
-) where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    let mut buf_reader = BufReader::new(reader);
-    let fault = loop {
-        match read_dap_frame(&mut buf_reader, max_header_bytes, max_frame_bytes).await {
-            Ok(Some(DapWireMessage::Response {
-                request_seq,
-                success,
-                command,
-                message,
-                body,
-                ..
-            })) => {
-                if let Some(tx) = shared.pending.lock().await.remove(&request_seq) {
-                    let outcome = if success {
-                        Ok(body.unwrap_or(Value::Null))
-                    } else {
-                        Err(DapError::AdapterCommandFailed {
-                            command,
-                            message: message
-                                .unwrap_or_else(|| "adapter returned success=false".to_owned()),
-                        })
-                    };
-                    let _ = tx.send(outcome);
-                }
-            }
+#[cfg(test)]
+mod tests {
+    use tokio::time::timeout;
 
-            Ok(Some(DapWireMessage::Event { seq, event, body })) => {
-                shared.runtime.lock().await.ingest_event(seq, event, body);
-                shared.event_notify.notify_waiters();
-            }
+    use super::{fake_adapter::FakeAdapter, *};
+    use crate::framing::DapWireMessage;
 
-            // Deny reverse requests (such as `runInTerminal`) fail-closed so confined adapters never escape!
-            Ok(Some(DapWireMessage::Request {
-                seq: req_seq,
-                command,
-                ..
-            })) => {
-                let resp_seq = shared.next_seq.fetch_add(1, Ordering::Relaxed);
-                let deny_resp = DapWireMessage::Response {
-                    seq: resp_seq,
-                    request_seq: req_seq,
-                    success: false,
-                    command,
-                    message: Some(
-                        "reverse requests (e.g. runInTerminal) are denied by OMS DAP confinement"
-                            .to_owned(),
-                    ),
-                    body: None,
-                };
-                if let Some(ref mut pipe) = *writer.lock().await {
-                    let _ = write_dap_frame(pipe, &deny_resp, max_frame_bytes).await;
-                }
-            }
+    /// Longer than any step here takes, and shorter than the request timeout.
+    const DEADLINE: Duration = Duration::from_secs(10);
 
-            Ok(None) => {
-                break LatchedDapFault::Closed("DAP adapter closed stdout (EOF)".to_owned());
-            }
-
-            Err(err) => {
-                break LatchedDapFault::from_error(&err);
-            }
-        }
-    };
-
-    *shared.latched_fault.lock().await = Some(fault.clone());
-    let drained: Vec<_> = shared
-        .pending
-        .lock()
-        .await
-        .drain()
-        .map(|(_, tx)| tx)
-        .collect();
-    for tx in drained {
-        let _ = tx.send(Err(fault.to_error()));
+    fn connect(input_buffer: usize) -> (FakeAdapter, DapClient) {
+        FakeAdapter::connect(input_buffer, DapClientConfig::for_workspace(Path::new("/")))
     }
-    shared.event_notify.notify_waiters();
+
+    #[tokio::test]
+    async fn nothing_is_sent_after_half_a_request() {
+        let (mut adapter, client) = connect(16);
+        timeout(Duration::ZERO, client.send_request("threads", None, None))
+            .await
+            .expect_err("the request does not fit in the pipe");
+
+        let error = client.send_request("threads", None, None).await;
+        assert!(
+            matches!(&error, Err(DapError::TransportClosed(_))),
+            "{error:?}"
+        );
+        assert_eq!(adapter.next_request().await, None);
+    }
+
+    #[tokio::test]
+    async fn an_adapter_that_does_not_read_blocks_neither_events_nor_the_end() {
+        let (mut adapter, client) = connect(16);
+        for seq in 1..=3 {
+            adapter
+                .send(&DapWireMessage::Request {
+                    seq,
+                    command: "runInTerminal".to_owned(),
+                    arguments: None,
+                })
+                .await;
+        }
+        adapter
+            .send_event("stopped", json!({ "reason": "entry" }))
+            .await;
+
+        assert_eq!(
+            client.wait_for_stop_or_terminate(0, DEADLINE).await,
+            (DapSessionStatus::Stopped, false)
+        );
+        timeout(DEADLINE, client.disconnect_and_kill(true))
+            .await
+            .expect("the end must not wait for the adapter")
+            .expect("disconnect");
+    }
+
+    #[tokio::test]
+    async fn disconnecting_wakes_up_everybody_who_waits() {
+        let (_adapter, client) = connect(4096);
+        let everybody = async {
+            tokio::join!(
+                client.send_request("continue", None, None),
+                client.wait_for_stop_or_terminate(0, 2 * DEADLINE),
+                client.disconnect_and_kill(true),
+            )
+        };
+        let (answer, ended, disconnected) = timeout(DEADLINE, everybody)
+            .await
+            .expect("nobody may wait for the timeout of a request");
+        assert!(
+            matches!(&answer, Err(DapError::ConnectionLost(_))),
+            "{answer:?}"
+        );
+        assert_eq!(ended, (DapSessionStatus::Terminated, false));
+        disconnected.expect("disconnect");
+    }
 }

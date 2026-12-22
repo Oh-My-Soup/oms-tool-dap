@@ -395,9 +395,9 @@ impl DapSessionManager {
             }
 
             if req.stop_on_entry {
-                let _ = client
+                client
                     .wait_for_stop_or_terminate(pre_epoch, Duration::from_secs(2))
-                    .await?;
+                    .await;
             } else {
                 client.with_runtime(|_| {}).await;
                 let current = client.with_runtime(|rt| rt.status).await;
@@ -405,7 +405,9 @@ impl DapSessionManager {
                     current,
                     DapSessionStatus::Launching | DapSessionStatus::Configuring
                 ) {
-                    client.set_status(DapSessionStatus::Running).await;
+                    client
+                        .update_runtime(|runtime| runtime.status = DapSessionStatus::Running)
+                        .await;
                 }
             }
             Ok(())
@@ -515,9 +517,9 @@ impl DapSessionManager {
                     .send_request("configurationDone", Some(json!({})), None)
                     .await?;
             }
-            let _ = client
+            client
                 .wait_for_stop_or_terminate(pre_epoch, Duration::from_millis(250))
-                .await?;
+                .await;
             Ok(())
         }
         .await;
