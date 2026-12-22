@@ -13,6 +13,8 @@ The tool is named `debug`. Its `action` argument takes:
 - Inspect: `sessions`, `threads`, `stack_trace`, `scopes`, `variables`, `disassemble`, `read_memory`, `loaded_sources`, `modules`, `output`
 - Control: `launch`, `attach`, `set_breakpoint`, `remove_breakpoint`, `set_instruction_breakpoint`, `continue`, `step_over`, `step_in`, `step_out`, `pause`, `evaluate`, `disconnect`, `terminate`
 
+`disconnect` ends a program that the session launched, and lets one that it attached to go on. `terminate` ends both.
+
 You need to install a debug adapter, such as `lldb-dap`. None is bundled. The standalone `oms-tool-dap` binary takes its path in `--adapter-bin`, with one `--adapter-arg` per argument.
 
 In `oms-next`, list your adapters in the [config](https://github.com/Oh-My-Soup/oms-next/blob/main/docs/cli.md#language-servers-and-debug-adapters). A call chooses one with `adapter`, or by the file extension of `program`. The approval prompt shows the program, working directory, source file and address that a call names, and says when the adapter is not sandboxed. Paths must be in the workspace.
