@@ -47,7 +47,7 @@ impl DebugAdapter {
     }
 }
 
-/// Configuration for [`DapTool`].
+/// Configuration for [`DapTool`](super::DapTool).
 #[derive(Debug, Clone)]
 pub struct DapToolConfig {
     /// Authorized workspace root directory.

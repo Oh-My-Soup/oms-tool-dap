@@ -10,7 +10,7 @@ use crate::types::{BoundedOutputRing, DapBufferedEvent, DapSessionStatus};
 /// one event can be as large as a frame.
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
-/// Live adapter-event-driven mutable state tracked by [`DapClient`].
+/// Live adapter-event-driven mutable state tracked by [`DapClient`](super::DapClient).
 #[derive(Debug)]
 pub struct LiveDapRuntimeState {
     pub status: DapSessionStatus,
