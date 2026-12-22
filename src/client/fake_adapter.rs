@@ -1,7 +1,7 @@
 //! An adapter that a test plays itself, over pipes in memory.
 
 use serde_json::Value;
-use tokio::io::{BufReader, DuplexStream, duplex};
+use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream, duplex};
 
 use super::{DapClient, DapClientConfig};
 use crate::framing::{
@@ -26,6 +26,12 @@ impl FakeAdapter {
         };
         let client = DapClient::over_streams(client_writer, client_reader, config);
         (adapter, client)
+    }
+
+    /// Wait until a part of a request has arrived.
+    pub(crate) async fn wait_for_input(&mut self) {
+        let part = self.input.fill_buf().await.expect("the pipe is open");
+        assert!(!part.is_empty(), "the pipe was closed");
     }
 
     /// The next request: its number, command and arguments. `None` if the client closed the pipe,

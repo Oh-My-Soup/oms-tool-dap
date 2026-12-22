@@ -229,8 +229,10 @@ impl DapClient {
         R: AsyncRead + Unpin + Send + 'static,
     {
         let runtime = LiveDapRuntimeState::new(config.max_output_bytes, config.max_buffered_events);
-        let connection = Arc::new(Connection::new(writer, config.max_frame_bytes, runtime));
-        let running = Arc::clone(&connection).run(reader, config.max_header_bytes);
+        let (connection, requests) = Connection::new(config.max_frame_bytes, runtime);
+        let connection = Arc::new(connection);
+        let running =
+            Arc::clone(&connection).run(reader, config.max_header_bytes, writer, requests);
         let connection_task = tokio::spawn(running).abort_handle();
 
         Self {
@@ -441,15 +443,14 @@ impl DapClient {
             .await;
         }
 
+        // This also closes the input of the adapter.
         self.connection_task.abort();
         let killed = self.kill_adapter().await;
-        // Only now, because a write that the adapter did not read ends when the adapter does.
         self.connection
             .end(ConnectionFault::Closed(
                 "the debug session was disconnected".to_owned(),
             ))
             .await;
-        self.connection.close_writer().await;
         killed
     }
 
@@ -525,17 +526,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nothing_is_sent_after_half_a_request() {
+    async fn a_request_is_sent_to_its_end_if_its_call_is_cancelled() {
         let (mut adapter, client) = connect(16);
-        timeout(Duration::ZERO, client.send_request("threads", None, None))
-            .await
-            .expect_err("the request does not fit in the pipe");
+        tokio::select! {
+            answer = client.send_request("pause", None, None) => {
+                panic!("the request does not fit in the pipe: {answer:?}")
+            }
+            () = adapter.wait_for_input() => {}
+        }
 
+        let next = client.send_request("threads", None, None);
+        let (answer, _) = tokio::join!(next, async {
+            let (_, cancelled, _) = adapter.next_request().await.expect("a complete request");
+            assert_eq!(cancelled, "pause");
+            adapter.answer("threads", Ok(json!({}))).await
+        });
+        answer.expect("the session goes on");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_after_a_request_that_the_adapter_does_not_read() {
+        let mut config = DapClientConfig::for_workspace(Path::new("/"));
+        config.request_timeout = Duration::from_millis(50);
+        let (mut adapter, client) = FakeAdapter::connect(16, config);
         let error = client.send_request("threads", None, None).await;
-        assert!(
-            matches!(&error, Err(DapError::TransportClosed(_))),
-            "{error:?}"
-        );
+        assert!(matches!(&error, Err(DapError::Timeout { .. })), "{error:?}");
+        timeout(DEADLINE, async {
+            while !matches!(
+                client.send_request("threads", None, None).await,
+                Err(DapError::TransportClosed(_))
+            ) {}
+        })
+        .await
+        .expect("the pipe must be closed");
         assert_eq!(adapter.next_request().await, None);
     }
 

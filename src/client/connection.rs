@@ -6,13 +6,17 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
-    sync::{Notify, mpsc, oneshot},
+    sync::{
+        Notify,
+        mpsc::{self, error::SendTimeoutError},
+        oneshot,
+    },
 };
 
 use super::runtime_state::LiveDapRuntimeState;
@@ -25,6 +29,9 @@ use crate::{
 /// Answers to requests of the adapter that may wait to be sent. While there are more, nothing is
 /// read from the adapter.
 const MAX_QUEUED_REPLIES: usize = 64;
+
+/// Requests of calls that may wait to be written. Further calls wait until there is room.
+const MAX_QUEUED_REQUESTS: usize = 64;
 
 /// How long the adapter may take to read an answer when [`MAX_QUEUED_REPLIES`] are waiting. After
 /// that it counts as one that does not read its input. Many requests at once are no fault.
@@ -84,29 +91,55 @@ impl ConnectionFault {
     }
 }
 
-/// The input of the adapter.
-struct FrameWriter {
-    /// Taken for the time of a write. If the write is dropped or fails, half a frame may be in the
-    /// pipe, and the pipe is closed instead of put back.
-    pipe: tokio::sync::Mutex<Option<BoxAsyncWrite>>,
-    max_frame_bytes: usize,
+/// A request for the adapter. It is written to its end even if the call that sent it is cancelled,
+/// because the adapter would take the next request for the rest of it.
+pub(super) struct Outgoing {
+    frame: Vec<u8>,
+    queued_at: Instant,
+    /// How long the adapter may take to read it.
+    timeout: Duration,
+    /// Told when all of it was written. Dropped if the pipe is closed before that.
+    written: oneshot::Sender<()>,
 }
 
-impl FrameWriter {
-    async fn send(&self, message: &DapWireMessage) -> Result<(), DapError> {
-        let frame = encode_dap_frame(message, self.max_frame_bytes)?;
-        let mut slot = self.pipe.lock().await;
-        let mut pipe = slot
-            .take()
-            .ok_or_else(|| DapError::TransportClosed("DAP stdin pipe is closed".to_owned()))?;
-        write_encoded_frame(&mut pipe, &frame).await?;
-        *slot = Some(pipe);
-        Ok(())
+/// Write requests and replies one after the other. This ends, and closes the pipe, if one of them
+/// cannot be written completely.
+async fn write_messages(
+    mut pipe: BoxAsyncWrite,
+    mut requests: mpsc::Receiver<Outgoing>,
+    mut replies: mpsc::Receiver<Vec<u8>>,
+) -> Result<(), DapError> {
+    loop {
+        tokio::select! {
+            Some(frame) = replies.recv() => write_encoded_frame(&mut pipe, &frame).await?,
+            Some(request) = requests.recv() => {
+                // Its call has reported the timeout, so the program must not go on much later.
+                if request.queued_at.elapsed() >= request.timeout {
+                    continue;
+                }
+                let write = write_encoded_frame(&mut pipe, &request.frame);
+                tokio::time::timeout(request.timeout, write)
+                    .await
+                    .map_err(|_elapsed| pipe_closed())??;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the call may have been cancelled, and then nobody waits for this"
+                )]
+                let _ = request.written.send(());
+            }
+            else => return Ok(()),
+        }
     }
 }
 
+fn pipe_closed() -> DapError {
+    DapError::TransportClosed("DAP stdin pipe is closed".to_owned())
+}
+
 pub(super) struct Connection {
-    writer: FrameWriter,
+    /// Read by [`write_messages`]. Closed together with the pipe.
+    requests: mpsc::Sender<Outgoing>,
+    max_frame_bytes: usize,
     /// The requests without an answer, by their `seq`.
     pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
     pub(super) runtime: tokio::sync::Mutex<LiveDapRuntimeState>,
@@ -118,22 +151,22 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    /// The connection, and the requests that [`Self::run`] has to write.
     pub(super) fn new(
-        writer: BoxAsyncWrite,
         max_frame_bytes: usize,
         runtime: LiveDapRuntimeState,
-    ) -> Self {
-        Self {
-            writer: FrameWriter {
-                pipe: tokio::sync::Mutex::new(Some(writer)),
-                max_frame_bytes,
-            },
+    ) -> (Self, mpsc::Receiver<Outgoing>) {
+        let (requests, queued_requests) = mpsc::channel(MAX_QUEUED_REQUESTS);
+        let connection = Self {
+            requests,
+            max_frame_bytes,
             pending: Mutex::new(HashMap::new()),
             runtime: tokio::sync::Mutex::new(runtime),
             changed: Notify::new(),
             fault: OnceLock::new(),
             next_seq: AtomicU64::new(1),
-        }
+        };
+        (connection, queued_requests)
     }
 
     fn lock_pending(&self) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<Answer>>> {
@@ -151,6 +184,25 @@ impl Connection {
         self.fault
             .get()
             .map_or(Ok(()), |fault| Err(fault.to_error()))
+    }
+
+    /// Send a request and wait until it is written.
+    async fn send(&self, request: &DapWireMessage, timeout: Duration) -> Result<(), DapError> {
+        let (sender, written) = oneshot::channel();
+        let outgoing = Outgoing {
+            frame: encode_dap_frame(request, self.max_frame_bytes)?,
+            queued_at: Instant::now(),
+            timeout,
+            written: sender,
+        };
+        self.requests
+            .send(outgoing)
+            .await
+            .map_err(|_closed| pipe_closed())?;
+        // Part of the request may have arrived.
+        written
+            .await
+            .map_err(|_closed| DapError::ConnectionLost("DAP stdin pipe is closed".to_owned()))
     }
 
     /// Send a request. `timeout` counts for sending it, and again for its answer.
@@ -182,11 +234,8 @@ impl Connection {
             command: command.to_owned(),
             arguments,
         };
-        match tokio::time::timeout(timeout, self.writer.send(&request)).await {
-            Ok(Ok(())) => Ok(pending),
-            // Part of the request may have arrived.
-            Ok(Err(DapError::Io(reason))) => Err(DapError::ConnectionLost(reason)),
-            Ok(Err(error)) => Err(error),
+        match tokio::time::timeout(timeout, self.send(&request, timeout)).await {
+            Ok(sent) => sent.map(|()| pending),
             Err(_elapsed) => Err(DapError::Timeout {
                 command: command.to_owned(),
                 timeout_ms: timeout.as_millis() as u64,
@@ -195,42 +244,44 @@ impl Connection {
     }
 
     /// Exchange messages with the adapter until it closes its output or breaks the protocol.
-    pub(super) async fn run<R>(self: Arc<Self>, reader: R, max_header_bytes: usize)
-    where
+    pub(super) async fn run<R>(
+        self: Arc<Self>,
+        reader: R,
+        max_header_bytes: usize,
+        writer: BoxAsyncWrite,
+        requests: mpsc::Receiver<Outgoing>,
+    ) where
         R: AsyncRead + Unpin,
     {
-        let (replies, mut queued_replies) = mpsc::channel(MAX_QUEUED_REPLIES);
+        let (replies, queued_replies) = mpsc::channel(MAX_QUEUED_REPLIES);
         let receive = async {
             let fault = self.read_messages(reader, max_header_bytes, replies).await;
             self.end(fault).await;
         };
         // The adapter may write a lot before it reads its input again. If the reader wrote the
         // replies itself, both sides could wait for each other.
-        let reply = async {
-            while let Some(message) = queued_replies.recv().await {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "a broken connection also ends the reader, which reports it"
-                )]
-                let _ = self.writer.send(&message).await;
-            }
+        let write = async {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the calls see the closed pipe and report it"
+            )]
+            let _ = write_messages(writer, requests, queued_replies).await;
         };
-        tokio::join!(receive, reply);
+        tokio::join!(receive, write);
     }
 
     async fn read_messages<R>(
         &self,
         reader: R,
         max_header_bytes: usize,
-        replies: mpsc::Sender<DapWireMessage>,
+        replies: mpsc::Sender<Vec<u8>>,
     ) -> ConnectionFault
     where
         R: AsyncRead + Unpin,
     {
         let mut reader = BufReader::new(reader);
         loop {
-            let message =
-                read_dap_frame(&mut reader, max_header_bytes, self.writer.max_frame_bytes).await;
+            let message = read_dap_frame(&mut reader, max_header_bytes, self.max_frame_bytes).await;
             match message {
                 Ok(Some(DapWireMessage::Response {
                     request_seq,
@@ -274,8 +325,12 @@ impl Connection {
                         ),
                         body: None,
                     };
-                    let queued = replies.send_timeout(denial, FULL_QUEUE_TIMEOUT).await;
-                    if queued.is_err() {
+                    let frame = match encode_dap_frame(&denial, self.max_frame_bytes) {
+                        Ok(frame) => frame,
+                        Err(error) => return ConnectionFault::from_error(&error),
+                    };
+                    let queued = replies.send_timeout(frame, FULL_QUEUE_TIMEOUT).await;
+                    if let Err(SendTimeoutError::Timeout(_)) = queued {
                         return ConnectionFault::Framing(format!(
                             "the adapter sent more than {MAX_QUEUED_REPLIES} requests without reading the answers"
                         ));
@@ -300,11 +355,6 @@ impl Connection {
         }
         self.runtime.lock().await.status = DapSessionStatus::Terminated;
         self.changed.notify_waiters();
-    }
-
-    /// Close the input of the adapter.
-    pub(super) async fn close_writer(&self) {
-        drop(self.writer.pipe.lock().await.take());
     }
 }
 
