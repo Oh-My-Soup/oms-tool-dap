@@ -10,7 +10,7 @@
 //!   requiring explicit `DebugControl` / `ProcessSpawn` authority).
 //! - Fail-closed workspace path containment on `launch.program`, `cwd`, and breakpoint `file` paths.
 //! - Multi-session registry keyed by `session_id` with bounded output ring buffer and clean
-//!   adapter process-group termination on `disconnect`, `terminate`, `Drop`, or revocation
+//!   adapter process tree termination on `disconnect`, `terminate`, `Drop`, or revocation
 //!   ([`DapTool::revoke_session`]).
 //! - Adapters run in the OS sandbox unless [`DapExecutionMode::CleanEnvProcess`] is chosen. If the
 //!   system cannot confine an adapter, it is not started.

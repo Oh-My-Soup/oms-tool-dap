@@ -24,6 +24,7 @@ struct MockAdapterState {
     current_line: u64,
     continue_count: u64,
     breakpoints: BTreeMap<String, Vec<(u64, u64)>>, // source_path -> Vec<(bp_id, line)>
+    ignore_disconnect: bool,
     should_exit: bool,
 }
 
@@ -504,6 +505,10 @@ fn handle_request<W: Write>(
                 .get("expression")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            if expr == "crash_adapter" {
+                state.should_exit = true;
+                return Ok(());
+            }
             let ctx = args
                 .get("context")
                 .and_then(Value::as_str)
@@ -633,6 +638,8 @@ fn handle_request<W: Write>(
             send_event(state, out, "terminated", json!({}))?;
         }
 
+        "disconnect" if state.ignore_disconnect => {}
+
         "disconnect" => {
             send_response(state, out, request_seq, "disconnect", None)?;
             state.should_exit = true;
@@ -665,6 +672,7 @@ fn main() {
         current_line: 10,
         continue_count: 0,
         breakpoints: BTreeMap::new(),
+        ignore_disconnect: std::env::args().any(|arg| arg == "--ignore-disconnect"),
         should_exit: false,
     };
 

@@ -5,14 +5,15 @@
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
-    os::unix::fs::symlink,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use oms_confinement::{ConfinementPolicy, spawn_confined};
+use oms_confinement::{
+    ConfinementPolicy, probe_confinement_support, process_is_running, spawn_confined,
+};
 use oms_contracts::{
     ApprovalSeverity, AuthorizationDomain, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock,
     ContractSlot, FsConstraints, LogicalCallId, ModuleId, ModuleManifest, ModuleTransport,
@@ -82,15 +83,21 @@ fn full_debug_parent_caps(scope: ResourceScope) -> CapabilitySet {
 }
 
 async fn wait_until_pid_gone(pid: u32) -> bool {
-    let proc_path = format!("/proc/{pid}/status");
     for _ in 0..80 {
-        if !Path::new(&proc_path).exists() {
+        if !process_is_running(pid) {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    !Path::new(&proc_path).exists()
+    !process_is_running(pid)
 }
+
+/// The sandbox of Windows cannot give an adapter access to the workspace.
+const ADAPTER_MODE: DapExecutionMode = if cfg!(windows) {
+    DapExecutionMode::CleanEnvProcess
+} else {
+    DapExecutionMode::OsConfined
+};
 
 // ============================================================================
 // TEST 1: Live Confined Stdio Round-Trip Against `oms_mock_dap_adapter`
@@ -127,7 +134,7 @@ async fn test_1_live_stdio_dap_roundtrip_launch_breakpoint_inspect_eval_continue
     let mgr = DapSessionManager::new(
         tmp.path(),
         DapClientConfig::for_workspace(tmp.path()),
-        DapExecutionMode::OsConfined,
+        ADAPTER_MODE,
     )
     .expect("create DapSessionManager");
 
@@ -157,7 +164,7 @@ async fn test_1_live_stdio_dap_roundtrip_launch_breakpoint_inspect_eval_continue
         .await
         .unwrap()
         .expect("adapter pid");
-    assert!(Path::new(&format!("/proc/{adapter_pid}/status")).exists());
+    assert!(process_is_running(adapter_pid));
 
     // 2. set_breakpoint (+ instruction breakpoint)
     let (_bp_snap, bp_path, bps) = mgr
@@ -485,11 +492,19 @@ async fn test_2_action_classifier_and_oms_kernel_capability_admission() {
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(tmp.path().join("app"), b"bin").unwrap();
     let oms_session = SessionId::new(2);
+    let principal = DapAdapterPrincipal::attenuate(
+        "mock",
+        oms_session,
+        AuthorizationDomain::new("dap-test-2").unwrap(),
+        full_debug_parent_caps(scope),
+        full_debug_parent_caps(scope),
+    )
+    .expect("attenuate DAP principal");
     let mgr = Arc::new(
         DapSessionManager::new(
             tmp.path(),
             DapClientConfig::for_workspace(tmp.path()),
-            DapExecutionMode::CleanEnvProcess,
+            ADAPTER_MODE,
         )
         .unwrap(),
     );
@@ -505,7 +520,7 @@ async fn test_2_action_classifier_and_oms_kernel_capability_admission() {
             cwd: None,
             stop_on_entry: true,
             accepts_directory_program: false,
-            principal: None,
+            principal: Some(Arc::new(principal)),
             runtime: None,
         },
     )
@@ -569,9 +584,13 @@ async fn test_2_action_classifier_and_oms_kernel_capability_admission() {
             ),
             make_ctx(3),
         )
-        .await
-        .expect("evaluate(watch) must be admitted under read-only grant");
-    assert_eq!(watch_out.details_json["evaluation"]["result"], "43");
+        .await;
+    if ADAPTER_MODE == DapExecutionMode::OsConfined {
+        let watch_out = watch_out.expect("evaluate(watch) must be admitted under read-only grant");
+        assert_eq!(watch_out.details_json["evaluation"]["result"], "43");
+    } else {
+        assert!(matches!(watch_out, Err(SdkError::CapabilityDenied(_))));
+    }
 
     // Mutating / Exec actions (`attach`, `launch`, `evaluate(repl)`, `continue`) FAIL CLOSED!
     for denied_args in [
@@ -606,12 +625,9 @@ async fn test_2_action_classifier_and_oms_kernel_capability_admission() {
 #[tokio::test]
 async fn test_3_outside_workspace_launch_program_and_breakpoint_paths_rejected_fail_closed() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let outside = tempfile::tempdir().expect("outside tempdir");
-    let outside_prog = outside.path().join("evil_bin");
-    std::fs::write(&outside_prog, b"bin").unwrap();
-
-    let symlink_prog = tmp.path().join("symlink_escape_bin");
-    symlink(&outside_prog, &symlink_prog).expect("create escape symlink");
+    #[cfg(unix)] // Making a link needs a privilege on Windows.
+    std::os::unix::fs::symlink(std::env::temp_dir(), tmp.path().join("escape_link"))
+        .expect("create a link that leaves the workspace");
     std::fs::write(tmp.path().join("good_app"), b"bin").unwrap();
 
     let oms_session = SessionId::new(3);
@@ -628,7 +644,10 @@ async fn test_3_outside_workspace_launch_program_and_breakpoint_paths_rejected_f
         "../outside_bin",
         "sub/../../outside_bin",
         "~/.bashrc",
-        "symlink_escape_bin",
+        #[cfg(unix)]
+        "escape_link/evil_bin",
+        #[cfg(windows)]
+        "C:/Windows/win.ini",
     ] {
         let err = mgr
             .launch(
@@ -683,7 +702,10 @@ async fn test_3_outside_workspace_launch_program_and_breakpoint_paths_rejected_f
         "/etc/passwd",
         "../escape.c",
         "~/.gdbinit",
-        "symlink_escape_bin",
+        #[cfg(unix)]
+        "escape_link/evil_bin",
+        #[cfg(windows)]
+        "C:/Windows/win.ini",
     ] {
         let err = mgr
             .set_breakpoint(oms_session, Some("valid-1"), bad_bp_file, 10, None, None)
@@ -857,7 +879,7 @@ async fn test_6_transitive_adapter_attenuation_and_parent_revocation_kills_adapt
     let mgr = DapSessionManager::new(
         tmp.path(),
         DapClientConfig::for_workspace(tmp.path()),
-        DapExecutionMode::OsConfined,
+        ADAPTER_MODE,
     )
     .unwrap();
 
@@ -885,7 +907,7 @@ async fn test_6_transitive_adapter_attenuation_and_parent_revocation_kills_adapt
         .await
         .unwrap()
         .unwrap();
-    assert!(Path::new(&format!("/proc/{pid}/status")).exists());
+    assert!(process_is_running(pid));
 
     let statuses = principal.revoke_parent().await.expect("revoke_parent");
     assert_eq!(statuses.len(), 1);
@@ -955,6 +977,10 @@ async fn test_7_manifest_validation_and_zero_cap_confined_store_handshake() {
         ModuleManifest::from_toml_str(&roundtrip).expect("reparse manifest")
     );
 
+    if cfg!(windows) && std::env::var_os("CI").is_none() && probe_confinement_support().is_err() {
+        return; // Wine has no sandbox. The machines that run CI must have one.
+    }
+
     // Exact `oms-store` Step 7 zero-FS Landlock + seccomp handshake smoke test!
     let policy = ConfinementPolicy::new(dap_rpc_server_bin(), "oms-store-smoke:oms/tool-dap")
         .with_allow_network(false)
@@ -974,8 +1000,9 @@ async fn test_7_manifest_validation_and_zero_cap_confined_store_handshake() {
         &limits,
     );
 
-    let client = RpcToolClient::from_child(
-        child.inner_mut(),
+    let client = RpcToolClient::connect(
+        child.take_stdout().expect("piped stdout"),
+        child.take_stdin().expect("piped stdin"),
         ConnectionEpoch::initial(),
         host_info,
         Arc::new(DenyAllHostCapProxy::new("unused in dap test")),
@@ -1015,7 +1042,10 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
         .arg("--adapter-name=mock-dap")
         .arg("--adapter-bin")
         .arg(mock_dap_adapter_bin())
-        .arg("--confined")
+        .arg(match ADAPTER_MODE {
+            DapExecutionMode::OsConfined => "--confined",
+            DapExecutionMode::CleanEnvProcess => "--unconfined",
+        })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1167,6 +1197,7 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
 // Security Regression Tests (C3, H10, M2)
 // ============================================================================
 
+#[cfg(unix)] // Making a link needs a privilege on Windows.
 #[test]
 fn c3_dap_workspace_root_rejects_dangling_symlink_and_lazy_canonicalizes_root() {
     use std::os::unix::fs::symlink;
@@ -1307,6 +1338,7 @@ fn launch_args(dap_session_id: &str) -> serde_json::Value {
     })
 }
 
+#[cfg(unix)] // Windows refuses a sandboxed adapter, see the test below.
 /// Launch with an adapter that writes a file and exits. Returns whether the file exists.
 async fn adapter_can_write_file(mode: Option<DapExecutionMode>) -> bool {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1330,10 +1362,27 @@ async fn adapter_can_write_file(mode: Option<DapExecutionMode>) -> bool {
     marker.exists()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn adapters_are_confined_unless_the_caller_chooses_otherwise() {
     assert!(!adapter_can_write_file(None).await);
     assert!(adapter_can_write_file(Some(DapExecutionMode::CleanEnvProcess)).await);
+}
+
+#[cfg(windows)] // The sandbox of the other systems can read the workspace.
+#[test]
+fn a_sandboxed_adapter_is_refused_before_the_user_is_asked() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = DapTool::new(DapToolConfig::new(tmp.path()).with_adapter(adapter(
+        "native",
+        &[],
+        DapExecutionMode::OsConfined,
+    )));
+    let error = tool
+        .invocation_capabilities(&launch_args("one"))
+        .expect_err("the call must be refused")
+        .to_string();
+    assert!(error.contains("confined = false"), "{error}");
 }
 
 fn adapter(name: &str, languages: &[&str], execution_mode: DapExecutionMode) -> DebugAdapter {
@@ -1397,8 +1446,10 @@ async fn a_launch_asks_for_its_paths_and_for_what_its_adapter_can_do() {
     });
     assert_eq!(paths(&script), ["app.py", "data"]);
     assert!(is_unconfined(&script));
-    let binary = serde_json::json!({ "action": "launch", "program": "app" });
-    assert!(!is_unconfined(&binary));
+    if cfg!(unix) {
+        let binary = serde_json::json!({ "action": "launch", "program": "app" });
+        assert!(!is_unconfined(&binary));
+    }
     let breakpoint =
         serde_json::json!({ "action": "set_breakpoint", "file": "src/../app.py", "line": 1 });
     assert!(capabilities(&breakpoint).is_err(), "`..` is refused");
@@ -1447,10 +1498,16 @@ fn calls_on_one_debug_session_share_a_lock_and_others_do_not() {
 async fn an_adapter_that_ends_during_a_request_leaves_the_outcome_unknown() {
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(tmp.path().join("app"), b"bin").unwrap();
+    // It ends after it has read the start of the first request.
+    let (program, args) = if cfg!(windows) {
+        let program = std::env::var("ComSpec").expect("cmd.exe");
+        (program, ["/d", "/c", "set /p line="].as_slice())
+    } else {
+        ("/bin/sh".to_owned(), ["-c", "read -r line"].as_slice())
+    };
     let tool = DapTool::new(
         DapToolConfig::new(tmp.path())
-            // It ends after it has read the start of the first request.
-            .with_adapter_command("ends", "/bin/sh", ["-c", "read -r line"])
+            .with_adapter_command("ends", program, args.iter().copied())
             .with_execution_mode(DapExecutionMode::CleanEnvProcess),
     );
     let error = tool
@@ -1480,6 +1537,7 @@ async fn an_adapter_that_ends_during_a_request_leaves_the_outcome_unknown() {
 #[tokio::test]
 async fn revoking_a_session_kills_its_adapters_in_both_modes() {
     for mode in [
+        #[cfg(unix)] // Windows refuses a sandboxed adapter.
         DapExecutionMode::OsConfined,
         DapExecutionMode::CleanEnvProcess,
     ] {
@@ -1527,11 +1585,11 @@ async fn revoking_a_session_kills_its_adapters_in_both_modes() {
 async fn results_contain_no_terminal_control_sequences() {
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(tmp.path().join("app"), b"bin").unwrap();
-    let tool = DapTool::new(DapToolConfig::new(tmp.path()).with_adapter_command(
-        "mock",
-        mock_dap_adapter_bin(),
-        std::iter::empty::<String>(),
-    ));
+    let tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter_command("mock", mock_dap_adapter_bin(), std::iter::empty::<String>())
+            .with_execution_mode(ADAPTER_MODE),
+    );
     let run = |call_id: u64, args: serde_json::Value| {
         tool.execute(
             make_invocation(SessionId::new(1), call_id, args, Vec::new()),
@@ -1568,4 +1626,127 @@ async fn results_contain_no_terminal_control_sequences() {
         assert!(!result.details_json.to_string().contains("\\u001b"));
     }
     tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn running_code_in_an_adapter_without_a_sandbox_asks_for_full_access() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").unwrap();
+    let tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter(adapter(
+                "free",
+                &["free"],
+                DapExecutionMode::CleanEnvProcess,
+            ))
+            .with_adapter(adapter("boxed", &[], ADAPTER_MODE)),
+    );
+    let notice = |args: &serde_json::Value| {
+        let capabilities = tool.invocation_capabilities(args).expect("capabilities");
+        oms_contracts::wide_authority_notice(&capabilities)
+    };
+    let session = SessionId::new(1);
+    let run = |args: serde_json::Value, granted: Vec<CapabilitySpec>| {
+        tool.execute(make_invocation(session, 1, args, granted), make_ctx(1))
+    };
+    let start = |name: &str| {
+        serde_json::json!({
+            "action": "launch", "session_id": name, "adapter": name, "program": "app",
+            "stop_on_entry": true
+        })
+    };
+    let on = |session: &str, mut args: serde_json::Value| {
+        args["session_id"] = session.into();
+        args
+    };
+    let runs_code = [
+        serde_json::json!({ "action": "evaluate", "expression": "1" }),
+        serde_json::json!({ "action": "evaluate", "expression": "1", "context": "watch" }),
+        serde_json::json!({ "action": "continue" }),
+        serde_json::json!({ "action": "step_over" }),
+        serde_json::json!({ "action": "step_in" }),
+        serde_json::json!({ "action": "step_out" }),
+        serde_json::json!({ "action": "set_breakpoint", "file": "app", "line": 1 }),
+        serde_json::json!({ "action": "set_instruction_breakpoint" }),
+        serde_json::json!({ "action": "write_memory" }),
+        serde_json::json!({ "action": "custom_request" }),
+    ];
+
+    // The session is not known yet, so the call may reach the adapter without a sandbox.
+    assert_eq!(
+        notice(&on("free", runs_code[0].clone())),
+        Some("NO SANDBOX")
+    );
+    run(start("free"), Vec::new()).await.expect("launch");
+    run(start("boxed"), Vec::new()).await.expect("launch");
+
+    for args in runs_code {
+        assert_eq!(notice(&on("free", args.clone())), Some("NO SANDBOX"));
+        assert_eq!(notice(&args), Some("NO SANDBOX"), "any session: {args}");
+        if ADAPTER_MODE == DapExecutionMode::OsConfined {
+            assert_eq!(notice(&on("boxed", args.clone())), None, "{args}");
+        }
+    }
+    for action in ["threads", "output", "pause", "disconnect"] {
+        assert_eq!(notice(&serde_json::json!({ "action": action })), None);
+    }
+
+    let evaluate = on(
+        "free",
+        serde_json::json!({ "action": "evaluate", "expression": "1", "context": "watch" }),
+    );
+    let read_only = vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+        subpath: None,
+        constraints: FsConstraints::default(),
+    }];
+    let refused = run(evaluate.clone(), read_only)
+        .await
+        .expect_err("approved without the notice");
+    assert!(
+        matches!(&refused, SdkError::CapabilityDenied(reason) if reason.contains("not sandboxed")),
+        "{refused:?}"
+    );
+    let granted = tool
+        .invocation_capabilities(&evaluate)
+        .expect("capabilities");
+    run(evaluate, granted).await.expect("approved evaluate");
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn ending_adapters_does_not_wait_for_answers_that_cannot_come() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").unwrap();
+    let tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter_command("mock", mock_dap_adapter_bin(), ["--ignore-disconnect"])
+            .with_execution_mode(DapExecutionMode::CleanEnvProcess),
+    );
+    let run = |session: SessionId, args: serde_json::Value| {
+        tool.execute(make_invocation(session, 1, args, Vec::new()), make_ctx(1))
+    };
+    let session = SessionId::new(1);
+
+    // Each adapter would cost 800 ms, one after the other.
+    for name in ["one", "two", "three", "four"] {
+        run(session, launch_args(name)).await.expect("launch");
+    }
+    let start = Instant::now();
+    tool.shutdown_all().await;
+    assert!(start.elapsed() < Duration::from_millis(2400));
+
+    // An adapter that is gone or revoked cannot answer at all.
+    run(session, launch_args("crashed")).await.expect("launch");
+    run(
+        session,
+        serde_json::json!({ "action": "evaluate", "expression": "crash_adapter" }),
+    )
+    .await
+    .expect_err("the adapter ends");
+    run(session, launch_args("revoked")).await.expect("launch");
+    let start = Instant::now();
+    tool.revoke_session(session).await.expect("revoke");
+    tool.shutdown_all().await;
+    assert!(start.elapsed() < Duration::from_millis(800));
 }

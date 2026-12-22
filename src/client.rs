@@ -1,6 +1,6 @@
 //! Async `Content-Length`-framed Debug Adapter Protocol wire client (`DapClient`)
 //! with `seq`/`request_seq` correlation, live event buffering (`initialized`, `stopped`,
-//! `output`, `terminated`, `breakpoint`), bounded output ring buffer, and process-group
+//! `output`, `terminated`, `breakpoint`), bounded output ring buffer, and process tree
 //! subprocess cleanup on `disconnect` / `Drop`.
 
 use std::{
@@ -15,8 +15,8 @@ use std::{
 };
 
 use oms_confinement::{
-    ChildSlot, ConfinementPolicy, GroupSlot, StdioConfig, StdioMode, spawn_clean_env,
-    spawn_confined_with_stdio,
+    CHILD_LOCALE, ChildSlot, ConfinementPolicy, StdioConfig, StdioMode, TreeSlot,
+    default_search_path, spawn_clean_env, spawn_confined_with_stdio,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -43,13 +43,13 @@ pub const DEFAULT_DAP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Sanitized non-interactive environment allowlist passed to spawned debug adapters.
 pub fn default_sanitized_dap_env(workspace_dir: &Path) -> Vec<(String, String)> {
     vec![
-        ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
+        ("PATH".to_owned(), default_search_path()),
         (
             "HOME".to_owned(),
             workspace_dir.to_string_lossy().into_owned(),
         ),
-        ("LANG".to_owned(), "C.UTF-8".to_owned()),
-        ("LC_ALL".to_owned(), "C.UTF-8".to_owned()),
+        ("LANG".to_owned(), CHILD_LOCALE.to_owned()),
+        ("LC_ALL".to_owned(), CHILD_LOCALE.to_owned()),
         ("TERM".to_owned(), "dumb".to_owned()),
     ]
 }
@@ -236,10 +236,10 @@ const ADAPTER_STDIO: StdioConfig = StdioConfig::Custom {
 };
 
 /// The adapter process. The principal shares the slot to kill it on revocation. Dropping a child
-/// kills its process group.
+/// kills its process tree.
 enum SupervisedAdapterProcess {
     Confined(ChildSlot),
-    CleanEnv(GroupSlot),
+    CleanEnv(TreeSlot),
     #[cfg(test)]
     FailingKill,
 }
@@ -310,10 +310,10 @@ impl DapClient {
         ))
     }
 
-    /// Spawn an unconfined DAP adapter subprocess in a dedicated process group (`setpgid(0, 0)`),
+    /// Spawn an unconfined DAP adapter subprocess as its own process tree (`setpgid(0, 0)`),
     /// which is killed on drop, with a sanitized environment (`env_clear` + explicit allowlist).
     ///
-    /// Revoking `principal` kills the process group. Without a principal only this client can.
+    /// Revoking `principal` kills the process tree. Without a principal only this client can.
     pub async fn spawn_clean_env<I, S>(
         adapter_name: impl Into<String>,
         cwd: &Path,
@@ -352,10 +352,10 @@ impl DapClient {
             DapError::TransportClosed("spawned DAP adapter missing piped stdout".to_owned())
         })?;
 
-        let group_slot = Arc::new(Mutex::new(Some(child)));
+        let tree_slot = Arc::new(Mutex::new(Some(child)));
         if let Some(authority) = &principal {
             authority
-                .attach_unconfined_child(Arc::clone(&group_slot))
+                .attach_unconfined_child(Arc::clone(&tree_slot))
                 .await?;
         }
 
@@ -366,7 +366,7 @@ impl DapClient {
             Box::new(stdin),
             stdout,
             pid,
-            SupervisedAdapterProcess::CleanEnv(group_slot),
+            SupervisedAdapterProcess::CleanEnv(tree_slot),
         ))
     }
 
@@ -487,6 +487,11 @@ impl DapClient {
             ));
         }
         Ok(())
+    }
+
+    /// Whether the adapter runs without a sandbox.
+    pub(crate) fn is_unconfined(&self) -> bool {
+        matches!(self.process, SupervisedAdapterProcess::CleanEnv(_))
     }
 
     async fn check_latched_fault(&self) -> Result<(), DapError> {
@@ -646,12 +651,16 @@ impl DapClient {
     }
 
     /// Send DAP `disconnect` (best effort), close pipes, and terminate & reap the adapter process tree.
+    ///
+    /// An adapter that was revoked or has closed the connection gets no request, because nothing
+    /// would answer it.
     #[expect(
         clippy::let_underscore_must_use,
         reason = "the disconnect request and process kill are best-effort cleanup"
     )]
     pub async fn disconnect_and_kill(&self, terminate_debuggee: bool) -> Result<(), DapError> {
-        if !self.disposed.swap(true, Ordering::SeqCst) {
+        let can_answer = self.check_active().is_ok() && self.check_latched_fault().await.is_ok();
+        if !self.disposed.swap(true, Ordering::SeqCst) && can_answer {
             let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
             self.shared.pending.lock().await.insert(seq, tx);
@@ -664,6 +673,10 @@ impl DapClient {
                 })),
             };
             let _ = tokio::time::timeout(Duration::from_millis(800), async {
+                // The reader may have ended since the check above, and then answers nothing.
+                if self.check_latched_fault().await.is_err() {
+                    return;
+                }
                 if let Some(ref mut pipe) = *self.writer.lock().await {
                     let _ = write_dap_frame(pipe, &req, self.config.max_frame_bytes).await;
                 }
@@ -686,7 +699,7 @@ impl DapClient {
             }
             SupervisedAdapterProcess::CleanEnv(slot) => {
                 if let Some(mut adapter) = slot.lock().await.take() {
-                    let _ = adapter.kill_group().await;
+                    let _ = adapter.kill().await;
                 }
             }
             #[cfg(test)]

@@ -390,6 +390,38 @@ impl DapTool {
         }
     }
 
+    /// The adapter for a `launch` or `attach`. A sandboxed one is refused on Windows before the user
+    /// is asked, because the sandbox there cannot give a program access to the workspace.
+    fn adapter_to_start(&self, input: &DapToolInput) -> Result<DebugAdapter, DapError> {
+        let adapter = self.select_adapter(input)?;
+        if cfg!(windows) && adapter.execution_mode == DapExecutionMode::OsConfined {
+            return Err(DapError::CapabilityDenied {
+                action: "spawn_dap_adapter".to_owned(),
+                reason: "Windows cannot run a debug adapter in a sandbox. Only the user can start this one without it, with `confined = false` for the adapter in the user config.toml, or with `--unconfined` for the standalone program".to_owned(),
+            });
+        }
+        Ok(adapter)
+    }
+
+    /// Whether a call can reach an adapter without a sandbox. If the session is not known yet, every
+    /// configured adapter counts.
+    fn may_reach_unconfined_adapter(&self, dap_session_id: Option<&str>) -> bool {
+        let by_session = self
+            .manager
+            .try_lock()
+            .ok()
+            .and_then(|manager| manager.as_ref()?.may_reach_unconfined(dap_session_id));
+        by_session.unwrap_or_else(|| {
+            let is_unconfined = |mode| mode == DapExecutionMode::CleanEnvProcess;
+            (self.config.adapter_program.is_some() && is_unconfined(self.config.execution_mode))
+                || self
+                    .config
+                    .adapters
+                    .iter()
+                    .any(|adapter| is_unconfined(adapter.execution_mode))
+        })
+    }
+
     fn adapter_names(&self) -> String {
         self.config
             .adapters
@@ -526,6 +558,47 @@ impl DapTool {
             .insert(invocation.session_id, Arc::clone(&principal));
         Ok(Some(principal))
     }
+}
+
+/// What code in an adapter without a sandbox can do.
+fn full_access_capabilities() -> [CapabilitySpec; 2] {
+    [
+        CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![
+                static_handle(DAP_ADAPTER_PROGRAM_HANDLE),
+                static_handle(DEBUG_CONTROL_HANDLE),
+            ],
+            allow_network: true,
+        },
+        CapabilitySpec::FsWrite {
+            root_handle: static_handle(HOST_FILESYSTEM_HANDLE),
+            subpath: None,
+            max_write_bytes: None,
+        },
+    ]
+}
+
+/// Refuse to run code in an adapter without a sandbox if the user did not see that when the call
+/// was approved, for example because the session started after that. An empty list comes from a
+/// caller that does not check capabilities.
+fn check_full_access_granted(
+    action: DebugAction,
+    granted: &[CapabilitySpec],
+) -> Result<(), DapError> {
+    let is_granted = granted.iter().any(|capability| {
+        matches!(
+            capability,
+            CapabilitySpec::FsWrite { root_handle, .. }
+                if root_handle.as_str() == HOST_FILESYSTEM_HANDLE
+        )
+    });
+    if granted.is_empty() || is_granted {
+        return Ok(());
+    }
+    Err(DapError::CapabilityDenied {
+        action: action.as_str().to_owned(),
+        reason: "the adapter of this debug session is not sandboxed, and the call was approved without that notice. Repeat the call to ask again".to_owned(),
+    })
 }
 
 fn format_summary_lines(summary: &DapSessionSummary) -> Vec<String> {
@@ -715,7 +788,7 @@ impl Tool for DapTool {
     }
 
     /// What the action needs, with the paths and the address that the call names. Starting an
-    /// unconfined adapter also needs the network and all files.
+    /// unconfined adapter, or running code through one, also needs the network and all files.
     fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
         let input = DapToolInput::parse(arguments)?;
         let mut capabilities = input.classify()?.required_capabilities;
@@ -739,21 +812,18 @@ impl Tool for DapTool {
                 },
             });
         }
-        if !matches!(input.action, DebugAction::Launch | DebugAction::Attach) {
-            return Ok(capabilities);
-        }
-
-        if self.select_adapter(&input)?.execution_mode == DapExecutionMode::CleanEnvProcess {
-            for capability in &mut capabilities {
-                if let CapabilitySpec::ProcessSpawn { allow_network, .. } = capability {
-                    *allow_network = true;
-                }
+        let has_full_access = match input.action {
+            DebugAction::Launch | DebugAction::Attach => {
+                self.adapter_to_start(&input)?.execution_mode == DapExecutionMode::CleanEnvProcess
             }
-            capabilities.push(CapabilitySpec::FsWrite {
-                root_handle: static_handle(HOST_FILESYSTEM_HANDLE),
-                subpath: None,
-                max_write_bytes: None,
-            });
+            action => {
+                action.can_run_code()
+                    && self.may_reach_unconfined_adapter(input.session_id.as_deref())
+            }
+        };
+        if has_full_access {
+            capabilities.retain(|spec| !matches!(spec, CapabilitySpec::ProcessSpawn { .. }));
+            capabilities.extend(full_access_capabilities());
         }
         if let (DebugAction::Attach, Some(port)) = (input.action, input.port) {
             let host = input.host.as_deref().unwrap_or("127.0.0.1");
@@ -807,7 +877,17 @@ impl Tool for DapTool {
 
         let mgr = self.get_or_init_manager().await?;
         let caller = invocation.session_id;
-        let dap_sid = input.session_id.as_deref();
+        let checked_target;
+        let mut dap_sid = input.session_id.as_deref();
+        if input.action.can_run_code() {
+            let (target, is_unconfined) = mgr.call_target(caller, dap_sid).await?;
+            if is_unconfined {
+                check_full_access_granted(input.action, &invocation.granted_capabilities)?;
+            }
+            // The call must not reach another session than the checked one.
+            checked_target = target;
+            dap_sid = Some(&checked_target);
+        }
         let wait_timeout = input.timeout_ms.map_or(self.config.request_timeout, |ms| {
             Duration::from_millis(ms.max(1))
         });
@@ -830,7 +910,7 @@ impl Tool for DapTool {
                 let program = input.program.as_deref().ok_or_else(|| {
                     DapError::InvalidArgument("`program` is required for `launch`".to_owned())
                 })?;
-                let adapter = self.select_adapter(&input)?;
+                let adapter = self.adapter_to_start(&input)?;
 
                 let snapshot = mgr
                     .launch(
@@ -863,7 +943,7 @@ impl Tool for DapTool {
             }
 
             DebugAction::Attach => {
-                let adapter = self.select_adapter(&input)?;
+                let adapter = self.adapter_to_start(&input)?;
 
                 let snapshot = mgr
                     .attach(

@@ -41,7 +41,7 @@ pub enum DapError {
     #[error("invalid confinement policy for DAP adapter `{adapter_id}`: {reason}")]
     InvalidPolicy { adapter_id: String, reason: String },
 
-    /// Underlying Linux OS confinement error (`oms-confinement`).
+    /// Underlying OS confinement error (`oms-confinement`).
     #[error("OS confinement error: {0}")]
     Confinement(#[from] ConfinementError),
 

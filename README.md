@@ -1,6 +1,6 @@
 # oms-tool-dap
 
-Debug Adapter Protocol tool for [OMS](https://github.com/Oh-My-Soup/oms-next). It manages debug sessions: launch or attach, set breakpoints, step, and inspect stacks, variables, memory and output.
+Debug Adapter Protocol tool for [OMS](https://github.com/Oh-My-Soup/oms-next). It manages debug sessions: launch or attach, set breakpoints, step, and inspect stacks, variables, memory and output. It works on Linux, macOS and Windows. On Windows, adapters run only without a sandbox.
 
 ## Use
 
@@ -23,9 +23,11 @@ Terminal control sequences, such as colors, are removed from program output, var
 
 ## Sandbox
 
-The debug adapter runs in the Linux sandbox by default. There it can read the workspace and the system libraries. It has no network, cannot write files, start other processes or use `ptrace`, and is limited to 512 MiB of address space. If the system cannot set up the sandbox, the adapter is not started and the call returns an error.
+The debug adapter runs in the sandbox of Linux or macOS by default. There it can read the workspace and the system libraries. It has no network and cannot write files, start other processes or debug them. On Linux it is limited to 512 MiB of address space. If the system cannot set up the sandbox, the adapter is not started and the call returns an error.
 
-Adapters that start or attach to a real process, such as `lldb-dap`, need more than that. To run one without the sandbox, pass `--unconfined` to the standalone binary, or set `DapExecutionMode::CleanEnvProcess` in `DapToolConfig`. The adapter and the debugged program then have your full access to files and network. The tool description says so.
+The sandbox on Windows cannot give an adapter access to the workspace. Sandboxed adapters are refused there, and the error names the setting that turns the sandbox off.
+
+Adapters that start or attach to a real process, such as `lldb-dap`, need more than that. To run one without the sandbox, pass `--unconfined` to the standalone binary, or set `confined = false` for the adapter in the config of `oms-next`. In Rust, use `DapExecutionMode::CleanEnvProcess`. The adapter and the debugged program then have your full access to files and network. The tool description says so.
 
 In both cases the adapter belongs to one session. `DapTool::revoke_session` kills it with its child processes and refuses later calls of that session.
 

@@ -8,7 +8,7 @@ use std::{
     process::ExitStatus,
 };
 
-use oms_confinement::{ChildSlot, ConfinementPolicy, GroupSlot, RevocableChildren, Revoked};
+use oms_confinement::{ChildSlot, ConfinementPolicy, RevocableChildren, Revoked, TreeSlot};
 use oms_contracts::{
     ApprovalSeverity, AuthorizationDomain, CapabilitySpec, FsConstraints, RelativeResourcePath,
     ResourceHandleId, SchedulingClass, SessionId,
@@ -17,9 +17,7 @@ use oms_kernel::{
     AuthorityLayers, CapFlags, CapabilitySet, KernelError, ResourceScope, admit_capability,
     delegate_capabilities,
 };
-use oms_platform_fs_safe::{
-    WorkspaceBoundary, WorkspacePathError, check_path_text, normalize_without_parent,
-};
+use oms_platform_fs_safe::{WorkspaceBoundary, WorkspacePathError, check_path_text, slash_text};
 use serde::{Deserialize, Serialize};
 
 use crate::{error::DapError, types::DapEvaluateContext};
@@ -119,6 +117,24 @@ impl DebugAction {
             Self::Disconnect => "disconnect",
             Self::Terminate => "terminate",
         }
+    }
+
+    /// Whether the action can make the adapter of a running session execute code that the call
+    /// chooses or resumes. Adapters for scripts run every expression, also for `watch`, and
+    /// conditions of breakpoints.
+    pub(crate) const fn can_run_code(self) -> bool {
+        matches!(
+            self,
+            Self::SetBreakpoint
+                | Self::SetInstructionBreakpoint
+                | Self::Continue
+                | Self::StepOver
+                | Self::StepIn
+                | Self::StepOut
+                | Self::Evaluate
+                | Self::WriteMemory
+                | Self::CustomRequest
+        )
     }
 }
 
@@ -419,7 +435,7 @@ pub fn authorize_debug_action_from_specs(
 /// Authority principal representing a spawned DAP debug adapter subprocess.
 ///
 /// Uses [`oms_kernel::delegate_capabilities`] to enforce transitive non-amplification and
-/// attaches the adapter processes, confined or not, for immediate process-group termination on
+/// attaches the adapter processes, confined or not, for immediate process tree termination on
 /// revocation.
 #[derive(Debug)]
 pub struct DapAdapterPrincipal {
@@ -522,10 +538,10 @@ impl DapAdapterPrincipal {
             .map_err(|Revoked| self.revoked_error())
     }
 
-    /// Attach an unconfined child so [`Self::revoke_parent`] immediately kills its process group.
-    pub async fn attach_unconfined_child(&self, group_slot: GroupSlot) -> Result<(), DapError> {
+    /// Attach an unconfined child so [`Self::revoke_parent`] immediately kills its process tree.
+    pub async fn attach_unconfined_child(&self, tree_slot: TreeSlot) -> Result<(), DapError> {
         self.children
-            .attach_group(group_slot)
+            .attach_tree(tree_slot)
             .await
             .map_err(|Revoked| self.revoked_error())
     }
@@ -571,9 +587,9 @@ impl DapWorkspaceRoot {
     }
 
     /// Resolve a relative or absolute path (for `launch.program`, `cwd`, or breakpoint `file`)
-    /// strictly inside `workspace_root`, rejecting `..`, `~`, NUL bytes, backslashes,
-    /// outside-workspace absolute paths (`/etc/passwd`), and symlinks (including dangling symlinks)
-    /// escaping the workspace.
+    /// strictly inside `workspace_root`, rejecting `..`, `~`, NUL bytes, backslashes (except as the
+    /// separator on Windows), outside-workspace absolute paths (`/etc/passwd`), and symlinks
+    /// (including dangling symlinks) escaping the workspace.
     pub fn resolve_contained_path(&self, raw: &str) -> Result<PathBuf, DapError> {
         let contained = check_path_text(raw)
             .and_then(|text| self.boundary.resolve(Path::new(text)))
@@ -588,24 +604,19 @@ impl DapWorkspaceRoot {
     ///
     /// If the path uses `..` or lies outside the workspace.
     pub fn relative_without_io(&self, raw: &str) -> Result<RelativeResourcePath, DapError> {
-        let path = check_path_text(raw)
-            .and_then(|text| normalize_without_parent(Path::new(text)))
-            .map_err(|error| path_error(error, raw))?;
-        let canonical_root = self.boundary.canonical_root();
-        let relative = if path.is_relative() {
-            Some(path.as_path())
-        } else {
-            path.strip_prefix(self.as_path())
-                .ok()
-                .or_else(|| path.strip_prefix(canonical_root.as_deref()?).ok())
+        let outside = || DapError::OutsideWorkspace {
+            target: raw.to_owned(),
+            reason: "use a path relative to the workspace".to_owned(),
         };
-        relative
-            .and_then(Path::to_str)
+        let relative = check_path_text(raw)
+            .and_then(|text| self.boundary.relative_without_io(Path::new(text)))
+            .map_err(|error| match error {
+                WorkspacePathError::OutsideRoot { .. } => outside(),
+                other => path_error(other, raw),
+            })?;
+        slash_text(&relative)
             .and_then(|text| RelativeResourcePath::parse(text).ok())
-            .ok_or_else(|| DapError::OutsideWorkspace {
-                target: raw.to_owned(),
-                reason: "use a path relative to the workspace".to_owned(),
-            })
+            .ok_or_else(outside)
     }
 
     /// Resolve and validate `launch.program`: must lie strictly inside `workspace_root`

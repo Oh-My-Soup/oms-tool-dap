@@ -20,7 +20,7 @@ use std::{
 use oms_confinement::ConfinementPolicy;
 use oms_contracts::SessionId;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, task::JoinSet};
 
 use crate::{
     client::{DapClient, DapClientConfig},
@@ -38,10 +38,10 @@ use crate::{
 /// Execution backend mode for spawned DAP debug adapter subprocesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DapExecutionMode {
-    /// Unconfined process in its own process group, with a clean environment. The adapter and the
+    /// Unconfined process in its own process tree, with a clean environment. The adapter and the
     /// debugged program have the full access of the user, so this must be an explicit choice.
     CleanEnvProcess,
-    /// Linux Landlock + seccomp-BPF confinement with read access to the workspace, and without
+    /// The sandbox of the system with read access to the workspace, and without
     /// network, file writes, subprocesses or `ptrace`. If the system cannot confine the adapter,
     /// it is not started.
     #[default]
@@ -215,6 +215,36 @@ impl DapSessionManager {
             });
         }
         Ok(sess)
+    }
+
+    /// ID of the session that a call reaches, and whether its adapter runs without a sandbox.
+    pub(crate) async fn call_target(
+        &self,
+        caller: SessionId,
+        dap_session_id: Option<&str>,
+    ) -> Result<(String, bool), DapError> {
+        let session = self.resolve_session(caller, dap_session_id).await?;
+        Ok((
+            session.dap_session_id.clone(),
+            session.client.is_unconfined(),
+        ))
+    }
+
+    /// Whether a call can reach an adapter without a sandbox, for any caller. `None` if there is no
+    /// such session yet, or another call is changing the sessions.
+    pub(crate) fn may_reach_unconfined(&self, dap_session_id: Option<&str>) -> Option<bool> {
+        let sessions = self.sessions.try_lock().ok()?;
+        match dap_session_id {
+            Some(id) => sessions
+                .get(id)
+                .map(|session| session.client.is_unconfined()),
+            None if sessions.is_empty() => None,
+            None => Some(
+                sessions
+                    .values()
+                    .any(|session| session.client.is_unconfined()),
+            ),
+        }
     }
 
     async fn spawn_adapter_client(
@@ -1224,13 +1254,12 @@ impl DapSessionManager {
             list
         };
         self.active_by_owner.lock().await.clear();
+        // At the same time, because each adapter may need a moment to end.
+        let mut shutdowns = JoinSet::new();
         for session in drained {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "shutdown is best-effort; one failure must not stop the others"
-            )]
-            let _ = session.client.disconnect_and_kill(true).await;
+            shutdowns.spawn(async move { session.client.disconnect_and_kill(true).await });
         }
+        while shutdowns.join_next().await.is_some() {}
     }
 }
 
@@ -1294,9 +1323,10 @@ mod tests {
     #[tokio::test]
     async fn disconnect_removes_the_session_when_the_kill_fails() {
         let caller = SessionId::new(1);
+        let workspace = std::env::temp_dir();
         let mgr = DapSessionManager::new(
-            "/",
-            DapClientConfig::for_workspace(Path::new("/")),
+            &workspace,
+            DapClientConfig::for_workspace(&workspace),
             DapExecutionMode::OsConfined,
         )
         .expect("session manager");
