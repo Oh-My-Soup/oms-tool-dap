@@ -1,7 +1,8 @@
 //! Queries of a debug session: threads, stack, variables, memory, modules and program output.
 
 use oms_contracts::SessionId;
-use serde_json::json;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 use super::DapSessionManager;
 use crate::{
@@ -22,11 +23,7 @@ impl DapSessionManager {
     ) -> Result<(DapSessionSummary, Vec<DapThread>), DapError> {
         let sess = self.resolve_session(caller, dap_session_id).await?;
         let body = sess.client.send_request("threads", None, None).await?;
-        let threads: Vec<DapThread> = body
-            .get("threads")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let threads: Vec<DapThread> = take_list(body, "threads")?;
         Ok((sess.summary().await, threads))
     }
 
@@ -59,11 +56,7 @@ impl DapSessionManager {
                 None,
             )
             .await?;
-        let frames: Vec<DapStackFrame> = body
-            .get("stackFrames")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let frames: Vec<DapStackFrame> = take_list(body, "stackFrames")?;
         Ok((sess.summary().await, frames))
     }
 
@@ -79,11 +72,7 @@ impl DapSessionManager {
             .client
             .send_request("scopes", Some(json!({ "frameId": frame_id })), None)
             .await?;
-        let scopes: Vec<DapScope> = body
-            .get("scopes")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let scopes: Vec<DapScope> = take_list(body, "scopes")?;
         Ok((sess.summary().await, scopes))
     }
 
@@ -103,11 +92,7 @@ impl DapSessionManager {
                 None,
             )
             .await?;
-        let vars: Vec<DapVariable> = body
-            .get("variables")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let vars: Vec<DapVariable> = take_list(body, "variables")?;
         Ok((sess.summary().await, vars))
     }
 
@@ -174,11 +159,7 @@ impl DapSessionManager {
                 None,
             )
             .await?;
-        let instructions: Vec<DapDisassembledInstruction> = body
-            .get("instructions")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let instructions: Vec<DapDisassembledInstruction> = take_list(body, "instructions")?;
         Ok((sess.summary().await, instructions))
     }
 
@@ -221,11 +202,7 @@ impl DapSessionManager {
             .client
             .send_request("loadedSources", Some(json!({})), None)
             .await?;
-        let sources: Vec<DapSource> = body
-            .get("sources")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let sources: Vec<DapSource> = take_list(body, "sources")?;
         Ok((sess.summary().await, sources))
     }
 
@@ -249,11 +226,7 @@ impl DapSessionManager {
                 None,
             )
             .await?;
-        let modules: Vec<DapModule> = body
-            .get("modules")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let modules: Vec<DapModule> = take_list(body, "modules")?;
         Ok((sess.summary().await, modules))
     }
 
@@ -274,5 +247,15 @@ impl DapSessionManager {
             })
             .await;
         Ok((sess.summary().await, text, truncated))
+    }
+}
+
+/// The items in `field` of an answer. An answer without the field has none.
+fn take_list<Item: DeserializeOwned>(mut body: Value, field: &str) -> Result<Vec<Item>, DapError> {
+    match body.get_mut(field).map(Value::take) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(items) => serde_json::from_value(items).map_err(|error| {
+            DapError::Protocol(format!("invalid `{field}` in DAP answer: {error}"))
+        }),
     }
 }

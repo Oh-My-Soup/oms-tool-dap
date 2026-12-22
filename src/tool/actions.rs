@@ -328,7 +328,10 @@ impl DapTool {
             }
 
             DebugAction::Scopes => {
-                let frame_id = input.frame_id.unwrap_or(100);
+                let frame_id = match input.frame_id {
+                    Some(frame_id) => frame_id,
+                    None => top_frame_id(mgr, caller, dap_sid, input.thread_id).await?,
+                };
                 let (snapshot, scopes) = mgr.scopes(caller, dap_sid, frame_id).await?;
                 let mut lines = vec!["Scopes:".to_owned()];
                 for scope in &scopes {
@@ -585,4 +588,16 @@ impl DapTool {
             }
         }
     }
+}
+
+async fn top_frame_id(
+    mgr: &DapSessionManager,
+    caller: SessionId,
+    dap_sid: Option<&str>,
+    thread_id: Option<u64>,
+) -> Result<u64, DapError> {
+    let (_, frames) = mgr.stack_trace(caller, dap_sid, thread_id, Some(1)).await?;
+    frames.first().map(|frame| frame.id).ok_or_else(|| {
+        DapError::InvalidArgument("the thread has no stack frame, so pass `frame_id`".to_owned())
+    })
 }

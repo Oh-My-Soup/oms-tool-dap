@@ -1769,6 +1769,13 @@ async fn run(tool: &DapTool, args: serde_json::Value) -> Result<ToolOutput, SdkE
     .await
 }
 
+fn text_of(output: &ToolOutput) -> &str {
+    match output.content_blocks.as_slice() {
+        [ContentBlock::Text { text }] => text,
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn an_adapter_may_answer_the_launch_after_the_configuration() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1798,6 +1805,18 @@ async fn a_refused_breakpoint_is_not_sent_again() {
         Some(1)
     );
     assert_eq!(valid.details_json["breakpoints"][0]["line"], 5);
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn scopes_without_a_frame_are_those_of_the_innermost_one() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = mock_tool(tmp.path(), &[]);
+    run(&tool, launch_args("one")).await.expect("launch");
+    let scopes = run(&tool, serde_json::json!({ "action": "scopes" }))
+        .await
+        .expect("scopes");
+    assert!(text_of(&scopes).contains("Locals"));
     tool.shutdown_all().await;
 }
 

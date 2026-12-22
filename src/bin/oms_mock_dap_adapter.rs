@@ -440,7 +440,7 @@ fn handle_request<W: Write>(
                 Some(json!({
                     "stackFrames": [
                         {
-                            "id": 100,
+                            "id": TOP_FRAME_ID,
                             "name": "compute_target",
                             "source": {
                                 "name": "main.rs",
@@ -451,7 +451,7 @@ fn handle_request<W: Write>(
                             "instructionPointerReference": "0x401000"
                         },
                         {
-                            "id": 101,
+                            "id": TOP_FRAME_ID + 1,
                             "name": "main",
                             "source": {
                                 "name": "main.rs",
@@ -465,6 +465,10 @@ fn handle_request<W: Write>(
                     "totalFrames": 2
                 })),
             )?;
+        }
+
+        "scopes" if args.get("frameId").and_then(Value::as_u64) != Some(TOP_FRAME_ID) => {
+            send_refusal(state, out, request_seq, &command, "no such frame")?;
         }
 
         "scopes" => {
@@ -685,6 +689,9 @@ fn handle_request<W: Write>(
 
     Ok(())
 }
+
+/// The ID of the innermost stack frame. The one below it has the next number.
+const TOP_FRAME_ID: u64 = 7;
 
 /// - `--answer-launch-late`: answer `launch` only after `configurationDone`, as debugpy does.
 /// - `--ignore-disconnect`: never answer `disconnect`.

@@ -788,6 +788,37 @@ mod tests {
         FakeAdapter::connect(4096, DapClientConfig::for_workspace(Path::new("/")))
     }
 
+    /// A stopped session whose adapter the test plays.
+    async fn stopped_session(mgr: &DapSessionManager) -> FakeAdapter {
+        let (mut adapter, client) = connect();
+        adapter
+            .send_event("stopped", json!({ "reason": "breakpoint", "threadId": 4 }))
+            .await;
+        let stop = client
+            .wait_for_stop_or_terminate(0, Duration::from_secs(10))
+            .await;
+        assert_eq!(stop, (DapSessionStatus::Stopped, false));
+        register(mgr, "stopped", Some("/app"), client).await;
+        adapter
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_is_not_an_empty_list() {
+        let mgr = manager();
+        let mut adapter = stopped_session(&mgr).await;
+        let (threads, _) = tokio::join!(
+            mgr.threads(CALLER, None),
+            adapter.answer(
+                "threads",
+                Ok(json!({ "threads": [{ "id": -1, "name": "x" }] }))
+            ),
+        );
+        assert!(
+            matches!(&threads, Err(DapError::Protocol(reason)) if reason.contains("threads")),
+            "{threads:?}"
+        );
+    }
+
     #[tokio::test]
     async fn only_a_launched_program_ends_with_its_session() {
         for (program, is_ended) in [(Some("/app"), true), (None, false)] {
