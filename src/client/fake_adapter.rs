@@ -60,4 +60,20 @@ impl FakeAdapter {
         })
         .await;
     }
+
+    /// Answer the next request, which must be `expected`. Returns its arguments.
+    pub(crate) async fn answer(&mut self, expected: &str, answer: Result<Value, &str>) -> Value {
+        let (request_seq, command, arguments) = self.next_request().await.expect("a request");
+        assert_eq!(command, expected);
+        self.send(&DapWireMessage::Response {
+            seq: 0,
+            request_seq,
+            success: answer.is_ok(),
+            command,
+            message: answer.as_ref().err().map(|&message| message.to_owned()),
+            body: answer.ok(),
+        })
+        .await;
+        arguments
+    }
 }

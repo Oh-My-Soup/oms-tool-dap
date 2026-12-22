@@ -23,7 +23,7 @@ use std::{
 
 use oms_confinement::ConfinementPolicy;
 use oms_contracts::SessionId;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{sync::Mutex, task::JoinSet};
 
 use crate::{
@@ -88,6 +88,23 @@ pub struct DapAttachRequest {
     pub runtime: Option<AdapterRuntime>,
 }
 
+/// What `launch` and `attach` need for a new session.
+struct SessionStart {
+    dap_session_id: Option<String>,
+    adapter_name: String,
+    adapter_program: PathBuf,
+    adapter_args: Vec<String>,
+    principal: Option<Arc<DapAdapterPrincipal>>,
+    runtime: Option<AdapterRuntime>,
+    cwd: PathBuf,
+    /// `None` for `attach`.
+    program: Option<PathBuf>,
+    command: &'static str,
+    arguments: Value,
+    /// How long to wait for the program to stop, if it should stop at once.
+    first_stop: Option<Duration>,
+}
+
 struct ManagedDapSession {
     dap_session_id: String,
     owner_oms_session: SessionId,
@@ -100,6 +117,12 @@ struct ManagedDapSession {
 }
 
 impl ManagedDapSession {
+    /// Whether the adapter started the debugged program. Otherwise the user did, and the program
+    /// goes on without the debugger.
+    fn launched_program(&self) -> bool {
+        self.program.is_some()
+    }
+
     async fn summary(&self) -> DapSessionSummary {
         let (bp_files, bp_count) = {
             let guard = self.source_breakpoints.lock().await;
@@ -165,19 +188,28 @@ impl DapSessionManager {
         &self.workspace
     }
 
-    fn allocate_session_id(&self, requested: Option<String>) -> Result<String, DapError> {
-        if let Some(id) = requested {
-            let trimmed = id.trim();
-            if trimmed.is_empty() || trimmed.len() > 128 {
-                return Err(DapError::InvalidArgument(
-                    "session_id must be 1..=128 bytes".to_owned(),
-                ));
+    /// The requested ID, or a new one, that no session has.
+    async fn free_session_id(&self, requested: Option<String>) -> Result<String, DapError> {
+        let sessions = self.sessions.lock().await;
+        let Some(id) = requested else {
+            loop {
+                let number = self.next_session_num.fetch_add(1, Ordering::Relaxed);
+                let id = format!("dap-session-{number}");
+                if !sessions.contains_key(&id) {
+                    return Ok(id);
+                }
             }
-            Ok(trimmed.to_owned())
-        } else {
-            let number = self.next_session_num.fetch_add(1, Ordering::Relaxed);
-            Ok(format!("dap-session-{number}"))
+        };
+        let id = id.trim();
+        if id.is_empty() || id.len() > 128 {
+            return Err(DapError::InvalidArgument(
+                "session_id must be 1..=128 bytes".to_owned(),
+            ));
         }
+        if sessions.contains_key(id) {
+            return Err(session_exists(id));
+        }
+        Ok(id.to_owned())
     }
 
     async fn resolve_session(
@@ -339,108 +371,35 @@ impl DapSessionManager {
         caller: SessionId,
         req: DapLaunchRequest,
     ) -> Result<DapSessionSummary, DapError> {
-        // 1. Validate `cwd` and `launch.program` workspace containment BEFORE spawning!
-        let resolved_cwd = match req.cwd.as_deref() {
-            Some(raw_cwd) => self.workspace.resolve_contained_path(raw_cwd)?,
-            None => self.workspace.as_path().to_path_buf(),
-        };
-        let resolved_program = self
+        // Validate `cwd` and `launch.program` workspace containment BEFORE spawning!
+        let cwd = self.resolve_cwd(req.cwd.as_deref())?;
+        let program = self
             .workspace
             .resolve_launch_program(&req.program, req.accepts_directory_program)?;
-
-        let session_id = self.allocate_session_id(req.dap_session_id)?;
-        if self.sessions.lock().await.contains_key(&session_id) {
-            return Err(DapError::InvalidArgument(format!(
-                "DAP session `{session_id}` already exists"
-            )));
-        }
-
-        let client = self
-            .spawn_adapter_client(
-                &req.adapter_name,
-                &resolved_cwd,
-                &req.adapter_program,
-                &req.adapter_args,
-                req.principal,
-                req.runtime,
-            )
-            .await?;
-
-        let start_res: Result<(), DapError> = async {
-            let caps = self.initialize_adapter(&client).await?;
-            let pre_epoch = client.with_runtime(|rt| rt.stop_epoch).await;
-
-            client
-                .send_request(
-                    "launch",
-                    Some(json!({
-                        "request": "launch",
-                        "program": resolved_program.to_string_lossy(),
-                        "args": req.program_args,
-                        "cwd": resolved_cwd.to_string_lossy(),
-                        "stopOnEntry": req.stop_on_entry,
-                    })),
-                    None,
-                )
-                .await?;
-
-            client
-                .wait_for_initialized(self.client_config.request_timeout)
-                .await?;
-
-            if caps.supports_configuration_done_request {
-                client
-                    .send_request("configurationDone", Some(json!({})), None)
-                    .await?;
-            }
-
-            if req.stop_on_entry {
-                client
-                    .wait_for_stop_or_terminate(pre_epoch, Duration::from_secs(2))
-                    .await;
-            } else {
-                client.with_runtime(|_| {}).await;
-                let current = client.with_runtime(|rt| rt.status).await;
-                if matches!(
-                    current,
-                    DapSessionStatus::Launching | DapSessionStatus::Configuring
-                ) {
-                    client
-                        .update_runtime(|runtime| runtime.status = DapSessionStatus::Running)
-                        .await;
-                }
-            }
-            Ok(())
-        }
-        .await;
-
-        if let Err(err) = start_res {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort cleanup; the launch error is the one to report"
-            )]
-            let _ = client.disconnect_and_kill(true).await;
-            return Err(err);
-        }
-
-        let managed = Arc::new(ManagedDapSession {
-            dap_session_id: session_id.clone(),
-            owner_oms_session: caller,
-            adapter_name: req.adapter_name,
-            cwd: resolved_cwd,
-            program: Some(resolved_program),
-            client,
-            source_breakpoints: Mutex::new(BTreeMap::new()),
-            instruction_breakpoints: Mutex::new(Vec::new()),
+        let arguments = json!({
+            "request": "launch",
+            "program": program.to_string_lossy(),
+            "args": req.program_args,
+            "cwd": cwd.to_string_lossy(),
+            "stopOnEntry": req.stop_on_entry,
         });
-
-        let summary = managed.summary().await;
-        self.sessions
-            .lock()
-            .await
-            .insert(session_id.clone(), managed);
-        self.active_by_owner.lock().await.insert(caller, session_id);
-        Ok(summary)
+        self.start_session(
+            caller,
+            SessionStart {
+                dap_session_id: req.dap_session_id,
+                adapter_name: req.adapter_name,
+                adapter_program: req.adapter_program,
+                adapter_args: req.adapter_args,
+                principal: req.principal,
+                runtime: req.runtime,
+                cwd,
+                program: Some(program),
+                command: "launch",
+                arguments,
+                first_stop: req.stop_on_entry.then_some(Duration::from_secs(2)),
+            },
+        )
+        .await
     }
 
     /// Attach to a target process or port under a new managed DAP debug session.
@@ -467,90 +426,147 @@ impl DapSessionManager {
         if let Some(ref raw_host) = req.host {
             validate_attach_host(raw_host)?;
         }
-        let resolved_cwd = match req.cwd.as_deref() {
-            Some(raw_cwd) => self.workspace.resolve_contained_path(raw_cwd)?,
-            None => self.workspace.as_path().to_path_buf(),
-        };
+        let cwd = self.resolve_cwd(req.cwd.as_deref())?;
+        let arguments = json!({
+            "request": "attach",
+            "pid": req.pid,
+            "host": req.host,
+            "port": req.port,
+            "cwd": cwd.to_string_lossy(),
+        });
+        self.start_session(
+            caller,
+            SessionStart {
+                dap_session_id: req.dap_session_id,
+                adapter_name: req.adapter_name,
+                adapter_program: req.adapter_program,
+                adapter_args: req.adapter_args,
+                principal: req.principal,
+                runtime: req.runtime,
+                cwd,
+                program: None,
+                command: "attach",
+                arguments,
+                first_stop: Some(Duration::from_millis(250)),
+            },
+        )
+        .await
+    }
 
-        let session_id = self.allocate_session_id(req.dap_session_id)?;
-        if self.sessions.lock().await.contains_key(&session_id) {
-            return Err(DapError::InvalidArgument(format!(
-                "DAP session `{session_id}` already exists"
-            )));
+    fn resolve_cwd(&self, requested: Option<&str>) -> Result<PathBuf, DapError> {
+        match requested {
+            Some(raw_cwd) => self.workspace.resolve_contained_path(raw_cwd),
+            None => Ok(self.workspace.as_path().to_path_buf()),
         }
+    }
 
+    async fn start_session(
+        &self,
+        caller: SessionId,
+        start: SessionStart,
+    ) -> Result<DapSessionSummary, DapError> {
+        let dap_session_id = self.free_session_id(start.dap_session_id).await?;
         let client = self
             .spawn_adapter_client(
-                &req.adapter_name,
-                &resolved_cwd,
-                &req.adapter_program,
-                &req.adapter_args,
-                req.principal,
-                req.runtime,
+                &start.adapter_name,
+                &start.cwd,
+                &start.adapter_program,
+                &start.adapter_args,
+                start.principal,
+                start.runtime,
             )
             .await?;
-
-        let start_res: Result<(), DapError> = async {
-            let caps = self.initialize_adapter(&client).await?;
-            let pre_epoch = client.with_runtime(|rt| rt.stop_epoch).await;
-
-            client
-                .send_request(
-                    "attach",
-                    Some(json!({
-                        "request": "attach",
-                        "pid": req.pid,
-                        "host": req.host,
-                        "port": req.port,
-                        "cwd": resolved_cwd.to_string_lossy(),
-                    })),
-                    None,
-                )
-                .await?;
-
-            client
-                .wait_for_initialized(self.client_config.request_timeout)
-                .await?;
-
-            if caps.supports_configuration_done_request {
-                client
-                    .send_request("configurationDone", Some(json!({})), None)
-                    .await?;
-            }
-            client
-                .wait_for_stop_or_terminate(pre_epoch, Duration::from_millis(250))
-                .await;
-            Ok(())
-        }
-        .await;
-
-        if let Err(err) = start_res {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort cleanup; the attach error is the one to report"
-            )]
-            let _ = client.disconnect_and_kill(false).await;
-            return Err(err);
-        }
-
-        let managed = Arc::new(ManagedDapSession {
-            dap_session_id: session_id.clone(),
+        let session = Arc::new(ManagedDapSession {
+            dap_session_id,
             owner_oms_session: caller,
-            adapter_name: req.adapter_name,
-            cwd: resolved_cwd,
-            program: None,
+            adapter_name: start.adapter_name,
+            cwd: start.cwd,
+            program: start.program,
             client,
             source_breakpoints: Mutex::new(BTreeMap::new()),
             instruction_breakpoints: Mutex::new(Vec::new()),
         });
 
-        let summary = managed.summary().await;
-        self.sessions
+        let started = async {
+            self.start_debuggee(
+                &session.client,
+                start.command,
+                start.arguments,
+                start.first_stop,
+            )
+            .await?;
+            self.register_session(&session).await
+        };
+        if let Err(error) = started.await {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup; the error of the start is the one to report"
+            )]
+            let _ = session
+                .client
+                .disconnect_and_kill(session.launched_program())
+                .await;
+            return Err(error);
+        }
+        Ok(session.summary().await)
+    }
+
+    /// Send `launch` or `attach` and complete the configuration of the adapter.
+    ///
+    /// Many adapters, such as debugpy, answer the request only after `configurationDone`. Others
+    /// send `initialized` only after their answer. So the answer and the event are awaited together.
+    async fn start_debuggee(
+        &self,
+        client: &DapClient,
+        command: &str,
+        arguments: Value,
+        first_stop: Option<Duration>,
+    ) -> Result<(), DapError> {
+        let capabilities = self.initialize_adapter(client).await?;
+        let started = client.begin_request(command, Some(arguments), None).await?;
+        let configure = async {
+            client
+                .wait_for_initialized(self.client_config.request_timeout)
+                .await?;
+            if capabilities.supports_configuration_done_request {
+                client
+                    .send_request("configurationDone", Some(json!({})), None)
+                    .await?;
+            }
+            Ok(())
+        };
+        // The answer comes first, because it says more about a failure.
+        tokio::try_join!(biased; started.wait(), configure)?;
+
+        if let Some(timeout) = first_stop {
+            client.wait_for_stop_or_terminate(0, timeout).await;
+        }
+        client
+            .update_runtime(|runtime| {
+                if matches!(
+                    runtime.status,
+                    DapSessionStatus::Launching | DapSessionStatus::Configuring
+                ) {
+                    runtime.status = DapSessionStatus::Running;
+                }
+            })
+            .await;
+        Ok(())
+    }
+
+    /// Make the session known and active. Another call may have taken its ID during the start.
+    async fn register_session(&self, session: &Arc<ManagedDapSession>) -> Result<(), DapError> {
+        let mut sessions = self.sessions.lock().await;
+        if sessions.contains_key(&session.dap_session_id) {
+            return Err(session_exists(&session.dap_session_id));
+        }
+        sessions.insert(session.dap_session_id.clone(), Arc::clone(session));
+        drop(sessions);
+        self.active_by_owner
             .lock()
             .await
-            .insert(session_id.clone(), managed);
-        self.active_by_owner.lock().await.insert(caller, session_id);
-        Ok(summary)
+            .insert(session.owner_oms_session, session.dap_session_id.clone());
+        Ok(())
     }
 
     /// Return buffered raw DAP events captured on the session (`initialized`, `stopped`, `output`, `terminated`, `breakpoint`).
@@ -621,6 +637,22 @@ impl DapSessionManager {
         Ok(Some(summary))
     }
 
+    /// End the debug session. A program that the session launched ends with it, and one that it
+    /// attached to goes on.
+    pub(crate) async fn leave(
+        &self,
+        caller: SessionId,
+        dap_session_id: Option<&str>,
+    ) -> Result<DapSessionSummary, DapError> {
+        let session = self.resolve_session(caller, dap_session_id).await?;
+        self.disconnect(
+            caller,
+            Some(&session.dap_session_id),
+            session.launched_program(),
+        )
+        .await
+    }
+
     /// Disconnect from the DAP adapter, remove the session from the active registry, and
     /// terminate & reap the adapter subprocess cleanly.
     ///
@@ -655,7 +687,8 @@ impl DapSessionManager {
         killed.map(|()| summary)
     }
 
-    /// Shut down and terminate all managed DAP adapter subprocesses across all sessions.
+    /// Shut down and terminate all managed DAP adapter subprocesses across all sessions. Programs
+    /// that a session attached to go on.
     pub async fn shutdown_all(&self) {
         let drained: Vec<Arc<ManagedDapSession>> = {
             let mut guard = self.sessions.lock().await;
@@ -667,10 +700,19 @@ impl DapSessionManager {
         // At the same time, because each adapter may need a moment to end.
         let mut shutdowns = JoinSet::new();
         for session in drained {
-            shutdowns.spawn(async move { session.client.disconnect_and_kill(true).await });
+            shutdowns.spawn(async move {
+                session
+                    .client
+                    .disconnect_and_kill(session.launched_program())
+                    .await
+            });
         }
         while shutdowns.join_next().await.is_some() {}
     }
+}
+
+fn session_exists(id: &str) -> DapError {
+    DapError::InvalidArgument(format!("DAP session `{id}` already exists"))
 }
 
 fn validate_attach_host(raw: &str) -> Result<(), DapError> {
@@ -703,58 +745,87 @@ fn validate_attach_host(raw: &str) -> Result<(), DapError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::fake_adapter::FakeAdapter;
 
-    async fn register(
-        mgr: &DapSessionManager,
-        caller: SessionId,
-        dap_session_id: &str,
-        kill_fails: bool,
-    ) {
-        let session = Arc::new(ManagedDapSession {
-            dap_session_id: dap_session_id.to_owned(),
-            owner_oms_session: caller,
-            adapter_name: "fake".to_owned(),
-            cwd: PathBuf::from("/"),
-            program: None,
-            client: Arc::new(DapClient::without_adapter(kill_fails)),
-            source_breakpoints: Mutex::new(BTreeMap::new()),
-            instruction_breakpoints: Mutex::new(Vec::new()),
-        });
-        mgr.sessions
-            .lock()
-            .await
-            .insert(dap_session_id.to_owned(), session);
-        mgr.active_by_owner
-            .lock()
-            .await
-            .insert(caller, dap_session_id.to_owned());
-    }
+    const CALLER: SessionId = SessionId::new(1);
 
-    #[tokio::test]
-    async fn disconnect_removes_the_session_when_the_kill_fails() {
-        let caller = SessionId::new(1);
+    fn manager() -> DapSessionManager {
         let workspace = std::env::temp_dir();
-        let mgr = DapSessionManager::new(
+        DapSessionManager::new(
             &workspace,
             DapClientConfig::for_workspace(&workspace),
             DapExecutionMode::OsConfined,
         )
-        .expect("session manager");
-        register(&mgr, caller, "healthy", false).await;
-        register(&mgr, caller, "failing", true).await;
+        .expect("session manager")
+    }
+
+    /// `program` is `None` for a session that attached to one.
+    async fn register(
+        mgr: &DapSessionManager,
+        dap_session_id: &str,
+        program: Option<&str>,
+        client: DapClient,
+    ) {
+        let session = Arc::new(ManagedDapSession {
+            dap_session_id: dap_session_id.to_owned(),
+            owner_oms_session: CALLER,
+            adapter_name: "fake".to_owned(),
+            cwd: PathBuf::from("/"),
+            program: program.map(PathBuf::from),
+            client: Arc::new(client),
+            source_breakpoints: Mutex::new(BTreeMap::new()),
+            instruction_breakpoints: Mutex::new(Vec::new()),
+        });
+        mgr.register_session(&session).await.expect("a free ID");
+    }
+
+    fn connect() -> (FakeAdapter, DapClient) {
+        FakeAdapter::connect(4096, DapClientConfig::for_workspace(Path::new("/")))
+    }
+
+    #[tokio::test]
+    async fn only_a_launched_program_ends_with_its_session() {
+        for (program, is_ended) in [(Some("/app"), true), (None, false)] {
+            let mgr = manager();
+            let (mut adapter, client) = connect();
+            register(&mgr, "one", program, client).await;
+            let (left, arguments) = tokio::join!(
+                mgr.leave(CALLER, None),
+                adapter.answer("disconnect", Ok(Value::Null)),
+            );
+            left.expect("disconnect");
+            assert_eq!(arguments["terminateDebuggee"], is_ended);
+
+            let (mut adapter, client) = connect();
+            register(&mgr, "two", program, client).await;
+            let ((), arguments) = tokio::join!(
+                mgr.shutdown_all(),
+                adapter.answer("disconnect", Ok(Value::Null)),
+            );
+            assert_eq!(arguments["terminateDebuggee"], is_ended);
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_removes_the_session_when_the_kill_fails() {
+        let mgr = manager();
+        for (name, kill_fails) in [("healthy", false), ("failing", true)] {
+            let client = DapClient::without_adapter(kill_fails);
+            register(&mgr, name, Some("/app"), client).await;
+        }
 
         let error = mgr
-            .disconnect(caller, None, true)
+            .disconnect(CALLER, None, true)
             .await
             .expect_err("the kill failure must be reported");
         assert!(matches!(&error, DapError::Io(reason) if reason == "injected kill failure"));
 
-        let listed = mgr.list_sessions(caller).await;
+        let listed = mgr.list_sessions(CALLER).await;
         assert_eq!(listed.len(), 1, "the failed session must be gone");
         assert_eq!(listed[0].session_id, "healthy");
 
         let next = mgr
-            .disconnect(caller, None, true)
+            .disconnect(CALLER, None, true)
             .await
             .expect("the remaining session must have become active");
         assert_eq!(next.session_id, "healthy");

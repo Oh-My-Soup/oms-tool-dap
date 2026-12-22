@@ -551,7 +551,7 @@ impl DapTool {
             }
 
             DebugAction::Disconnect => {
-                let snapshot = mgr.disconnect(caller, dap_sid, true).await?;
+                let snapshot = mgr.leave(caller, dap_sid).await?;
                 let text = format!("Disconnected debug session `{}`.", snapshot.session_id);
                 Ok(build_dap_output(
                     &text,

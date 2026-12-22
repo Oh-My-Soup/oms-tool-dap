@@ -5,7 +5,7 @@
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
@@ -18,7 +18,7 @@ use oms_contracts::{
     ApprovalSeverity, AuthorizationDomain, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock,
     ContractSlot, FsConstraints, LogicalCallId, ModuleId, ModuleManifest, ModuleTransport,
     MountMode, PublisherId, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass,
-    ToolInvocation, TrustClass, TurnId,
+    ToolInvocation, ToolOutput, TrustClass, TurnId,
 };
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::{
@@ -1749,4 +1749,61 @@ async fn ending_adapters_does_not_wait_for_answers_that_cannot_come() {
     tool.revoke_session(session).await.expect("revoke");
     tool.shutdown_all().await;
     assert!(start.elapsed() < Duration::from_millis(800));
+}
+
+/// A tool whose mock adapter gets `flags`.
+fn mock_tool(workspace: &Path, flags: &[&str]) -> DapTool {
+    std::fs::write(workspace.join("app"), b"bin").expect("write app");
+    DapTool::new(
+        DapToolConfig::new(workspace)
+            .with_adapter_command("mock", mock_dap_adapter_bin(), flags.iter().copied())
+            .with_execution_mode(ADAPTER_MODE),
+    )
+}
+
+async fn run(tool: &DapTool, args: serde_json::Value) -> Result<ToolOutput, SdkError> {
+    tool.execute(
+        make_invocation(SessionId::new(1), 1, args, Vec::new()),
+        make_ctx(1),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_adapter_may_answer_the_launch_after_the_configuration() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = mock_tool(tmp.path(), &["--answer-launch-late"]);
+    let launched = run(&tool, launch_args("late")).await.expect("launch");
+    assert_eq!(launched.details_json["snapshot"]["status"], "stopped");
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn a_session_id_is_given_only_once() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = mock_tool(tmp.path(), &[]);
+    let (first, second) = tokio::join!(
+        run(&tool, launch_args("dap-session-1")),
+        run(&tool, launch_args("dap-session-1")),
+    );
+    assert_ne!(first.is_ok(), second.is_ok(), "{first:?} {second:?}");
+
+    let unnamed = run(
+        &tool,
+        serde_json::json!({ "action": "launch", "program": "app" }),
+    )
+    .await
+    .expect("a new ID must be free");
+    assert_ne!(
+        unnamed.details_json["snapshot"]["sessionId"],
+        "dap-session-1"
+    );
+    let listed = run(&tool, serde_json::json!({ "action": "sessions" }))
+        .await
+        .expect("sessions");
+    assert_eq!(
+        listed.details_json["sessions"].as_array().map(Vec::len),
+        Some(2)
+    );
+    tool.shutdown_all().await;
 }

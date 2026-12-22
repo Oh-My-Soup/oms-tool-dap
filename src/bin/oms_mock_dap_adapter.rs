@@ -24,7 +24,8 @@ struct MockAdapterState {
     current_line: u64,
     continue_count: u64,
     breakpoints: BTreeMap<String, Vec<(u64, u64)>>, // source_path -> Vec<(bp_id, line)>
-    ignore_disconnect: bool,
+    /// The request that is answered after `configurationDone`.
+    waiting_launch: Option<u64>,
     should_exit: bool,
 }
 
@@ -165,7 +166,11 @@ fn handle_request<W: Write>(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            send_response(state, out, request_seq, "launch", None)?;
+            if has_flag("--answer-launch-late") {
+                state.waiting_launch = Some(request_seq);
+            } else {
+                send_response(state, out, request_seq, "launch", None)?;
+            }
             send_event(state, out, "initialized", json!({}))?;
             send_event(
                 state,
@@ -195,6 +200,9 @@ fn handle_request<W: Write>(
 
         "configurationDone" => {
             send_response(state, out, request_seq, "configurationDone", None)?;
+            if let Some(launch_seq) = state.waiting_launch.take() {
+                send_response(state, out, launch_seq, "launch", None)?;
+            }
             if state.stop_on_entry {
                 send_event(
                     state,
@@ -223,7 +231,6 @@ fn handle_request<W: Write>(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-
             let mut stored = Vec::with_capacity(req_bps.len());
             let mut wire_bps = Vec::with_capacity(req_bps.len());
             for bp in req_bps {
@@ -638,7 +645,7 @@ fn handle_request<W: Write>(
             send_event(state, out, "terminated", json!({}))?;
         }
 
-        "disconnect" if state.ignore_disconnect => {}
+        "disconnect" if has_flag("--ignore-disconnect") => {}
 
         "disconnect" => {
             send_response(state, out, request_seq, "disconnect", None)?;
@@ -662,6 +669,12 @@ fn handle_request<W: Write>(
     Ok(())
 }
 
+/// - `--answer-launch-late`: answer `launch` only after `configurationDone`, as debugpy does.
+/// - `--ignore-disconnect`: never answer `disconnect`.
+fn has_flag(flag: &str) -> bool {
+    std::env::args().any(|arg| arg == flag)
+}
+
 fn main() {
     let mut state = MockAdapterState {
         next_seq: 1,
@@ -672,7 +685,7 @@ fn main() {
         current_line: 10,
         continue_count: 0,
         breakpoints: BTreeMap::new(),
-        ignore_disconnect: std::env::args().any(|arg| arg == "--ignore-disconnect"),
+        waiting_launch: None,
         should_exit: false,
     };
 
