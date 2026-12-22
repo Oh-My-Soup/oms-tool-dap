@@ -233,6 +233,8 @@ enum SupervisedAdapterProcess {
         child: Box<Mutex<Option<tokio::process::Child>>>,
         pgid: Option<u32>,
     },
+    #[cfg(test)]
+    FailingKill,
 }
 
 type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
@@ -417,6 +419,27 @@ impl DapClient {
             process,
             reader_task: Mutex::new(Some(handle)),
         }
+    }
+
+    /// A client with no adapter behind it, whose kill either succeeds or always fails.
+    #[cfg(test)]
+    pub(crate) fn without_adapter(kill_fails: bool) -> Self {
+        let client = Self::from_parts(
+            "fake".to_owned(),
+            None,
+            DapClientConfig::for_workspace(Path::new("/")),
+            Box::new(tokio::io::sink()),
+            tokio::io::empty(),
+            None,
+            if kill_fails {
+                SupervisedAdapterProcess::FailingKill
+            } else {
+                SupervisedAdapterProcess::Confined(Arc::new(Mutex::new(None)))
+            },
+        );
+        // Nothing would answer the `disconnect` request, so skip its timeout.
+        client.disposed.store(true, Ordering::SeqCst);
+        client
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -669,6 +692,10 @@ impl DapClient {
                     let _ = adapter.wait().await;
                 }
             }
+            #[cfg(test)]
+            SupervisedAdapterProcess::FailingKill => {
+                return Err(DapError::Io("injected kill failure".to_owned()));
+            }
         }
 
         if let Some(handle) = self.reader_task.lock().await.take() {
@@ -702,6 +729,8 @@ impl Drop for DapClient {
                     }
                 }
             }
+            #[cfg(test)]
+            SupervisedAdapterProcess::FailingKill => {}
         }
         if let Ok(mut guard) = self.reader_task.try_lock() {
             if let Some(handle) = guard.take() {

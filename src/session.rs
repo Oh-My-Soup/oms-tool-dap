@@ -1159,6 +1159,8 @@ impl DapSessionManager {
 
     /// Disconnect from the DAP adapter, remove the session from the active registry, and
     /// terminate & reap the adapter subprocess cleanly.
+    ///
+    /// The session is removed even if the adapter cannot be killed; the error is still returned.
     pub async fn disconnect(
         &self,
         caller: SessionId,
@@ -1166,7 +1168,7 @@ impl DapSessionManager {
         terminate_debuggee: bool,
     ) -> Result<DapSessionSummary, DapError> {
         let sess = self.resolve_session(caller, dap_session_id).await?;
-        sess.client.disconnect_and_kill(terminate_debuggee).await?;
+        let killed = sess.client.disconnect_and_kill(terminate_debuggee).await;
         let summary = sess.summary().await;
 
         self.sessions.lock().await.remove(&sess.dap_session_id);
@@ -1186,7 +1188,7 @@ impl DapSessionManager {
             }
         }
 
-        Ok(summary)
+        killed.map(|()| summary)
     }
 
     /// Shut down and terminate all managed DAP adapter subprocesses across all sessions.
@@ -1233,4 +1235,64 @@ fn validate_attach_host(raw: &str) -> Result<(), DapError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn register(
+        mgr: &DapSessionManager,
+        caller: SessionId,
+        dap_session_id: &str,
+        kill_fails: bool,
+    ) {
+        let session = Arc::new(ManagedDapSession {
+            dap_session_id: dap_session_id.to_owned(),
+            owner_oms_session: caller,
+            adapter_name: "fake".to_owned(),
+            cwd: PathBuf::from("/"),
+            program: None,
+            client: Arc::new(DapClient::without_adapter(kill_fails)),
+            source_breakpoints: Mutex::new(BTreeMap::new()),
+            instruction_breakpoints: Mutex::new(Vec::new()),
+        });
+        mgr.sessions
+            .lock()
+            .await
+            .insert(dap_session_id.to_owned(), session);
+        mgr.active_by_owner
+            .lock()
+            .await
+            .insert(caller, dap_session_id.to_owned());
+    }
+
+    #[tokio::test]
+    async fn disconnect_removes_the_session_when_the_kill_fails() {
+        let caller = SessionId::new(1);
+        let mgr = DapSessionManager::new(
+            "/",
+            DapClientConfig::for_workspace(Path::new("/")),
+            DapExecutionMode::OsConfined,
+        )
+        .expect("session manager");
+        register(&mgr, caller, "healthy", false).await;
+        register(&mgr, caller, "failing", true).await;
+
+        let error = mgr
+            .disconnect(caller, None, true)
+            .await
+            .expect_err("the kill failure must be reported");
+        assert!(matches!(&error, DapError::Io(reason) if reason == "injected kill failure"));
+
+        let listed = mgr.list_sessions(caller).await;
+        assert_eq!(listed.len(), 1, "the failed session must be gone");
+        assert_eq!(listed[0].session_id, "healthy");
+
+        let next = mgr
+            .disconnect(caller, None, true)
+            .await
+            .expect("the remaining session must have become active");
+        assert_eq!(next.session_id, "healthy");
+    }
 }

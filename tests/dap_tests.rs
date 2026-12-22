@@ -904,6 +904,42 @@ async fn test_6_transitive_adapter_attenuation_and_parent_revocation_kills_adapt
     assert!(matches!(err_after, DapError::Revoked { .. }));
 }
 
+#[test]
+fn confinement_policy_with_write_access_requires_granted_fs_write() {
+    let scope = ResourceScope::Single(89);
+    let auth_domain = AuthorizationDomain::new("dap-write-policy").unwrap();
+    let read_only_caps = full_debug_parent_caps(scope);
+    let mut write_caps = read_only_caps;
+    write_caps.flags.fs_write = true;
+    let policy = ConfinementPolicy::new(mock_dap_adapter_bin(), auth_domain.as_str())
+        .with_read_write_path("/workspace");
+
+    let read_only = DapAdapterPrincipal::attenuate(
+        "read-only-dap",
+        SessionId::new(67),
+        auth_domain.clone(),
+        read_only_caps,
+        read_only_caps,
+    )
+    .unwrap();
+    let err = read_only
+        .validate_confinement_policy(&policy)
+        .expect_err("a principal without fs_write must not get writable paths");
+    assert!(matches!(&err, DapError::InvalidPolicy { reason, .. } if reason.contains("fs_write")));
+
+    let writable = DapAdapterPrincipal::attenuate(
+        "writable-dap",
+        SessionId::new(67),
+        auth_domain,
+        write_caps,
+        write_caps,
+    )
+    .unwrap();
+    writable
+        .validate_confinement_policy(&policy)
+        .expect("a principal with fs_write may get writable paths");
+}
+
 // ============================================================================
 // TEST 7: Manifest Validation & Zero-Capability Confined `oms-store` Handshake
 // ============================================================================

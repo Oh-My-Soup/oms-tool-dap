@@ -4,6 +4,8 @@
 //! (RFC-0001 v5 §4.3, §4.4 Slot 3, R6, R15, Phase 3).
 
 use std::{
+    future::Future,
+    io,
     path::{Component, Path, PathBuf},
     process::ExitStatus,
     sync::{
@@ -418,6 +420,52 @@ pub fn authorize_debug_action_from_specs(
     authorize_debug_action_with_kernel(classification, &layers, workspace_scope)
 }
 
+/// A child whose whole process tree can be killed. Tests implement it to make a kill fail.
+trait KillChild {
+    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send;
+}
+
+impl KillChild for ConfinedChild {
+    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
+        self.kill_tree()
+    }
+}
+
+/// Kill the child in every slot, even after one fails, and return the first error.
+///
+/// `slots` keeps the children that could not be killed, so another call retries them.
+async fn kill_children<Child: KillChild>(
+    slots: &mut Vec<Arc<Mutex<Option<Child>>>>,
+) -> io::Result<Vec<ExitStatus>> {
+    let mut statuses = Vec::with_capacity(slots.len());
+    let mut failed = Vec::new();
+    let mut first_error = None;
+    for slot in &*slots {
+        let mut guard = slot.lock().await;
+        let Some(child) = guard.as_mut() else {
+            continue;
+        };
+        let outcome = child.kill().await;
+        match outcome {
+            Ok(status) => {
+                *guard = None;
+                statuses.push(status);
+            }
+            Err(error) => {
+                failed.push(Arc::clone(slot));
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    *slots = failed;
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(statuses),
+    }
+}
+
 /// Authority principal representing a spawned DAP debug adapter subprocess.
 ///
 /// Uses [`oms_kernel::delegate_capabilities`] to enforce transitive non-amplification and
@@ -508,6 +556,13 @@ impl DapAdapterPrincipal {
                     .to_owned(),
             });
         }
+        if !policy.read_write_paths.is_empty() && !self.granted_caps.flags.fs_write {
+            return Err(DapError::InvalidPolicy {
+                adapter_id: self.adapter_id.clone(),
+                reason: "confinement policy grants read_write_paths without granted fs_write"
+                    .to_owned(),
+            });
+        }
         Ok(())
     }
 
@@ -534,22 +589,16 @@ impl DapAdapterPrincipal {
         Ok(())
     }
 
+    /// Revoke parent authority and kill the process tree of every attached adapter.
+    ///
+    /// Every child is tried. If any kill fails, the first error is returned and the children
+    /// that failed stay attached, so calling this again retries them.
     pub async fn revoke_parent(&self) -> Result<Vec<ExitStatus>, DapError> {
         self.revoked.store(true, Ordering::SeqCst);
-        let slots = {
-            let mut guard = self.attached_children.lock().await;
-            std::mem::take(&mut *guard)
-        };
-        let mut statuses = Vec::with_capacity(slots.len());
-        for slot in slots {
-            if let Some(mut child) = slot.lock().await.take() {
-                let status = child.kill_tree().await.map_err(|error| {
-                    DapError::Io(format!("kill_tree failed during DAP revocation: {error}"))
-                })?;
-                statuses.push(status);
-            }
-        }
-        Ok(statuses)
+        let mut slots = self.attached_children.lock().await;
+        kill_children(&mut slots).await.map_err(|error| {
+            DapError::Io(format!("kill_tree failed during DAP revocation: {error}"))
+        })
     }
 }
 
@@ -774,7 +823,7 @@ fn verify_no_symlink_escape(
                     });
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(DapError::OutsideWorkspace {
                     target: label.to_owned(),
@@ -785,4 +834,54 @@ fn verify_no_symlink_escape(
         cursor = ancestor.parent();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::ready;
+
+    use super::*;
+
+    struct FakeChild {
+        name: &'static str,
+        failures_left: u32,
+    }
+
+    impl KillChild for FakeChild {
+        fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
+            ready(match self.failures_left.checked_sub(1) {
+                Some(left) => {
+                    self.failures_left = left;
+                    Err(io::Error::other(self.name))
+                }
+                None => Ok(ExitStatus::default()),
+            })
+        }
+    }
+
+    fn slot(name: &'static str, failures_left: u32) -> Arc<Mutex<Option<FakeChild>>> {
+        Arc::new(Mutex::new(Some(FakeChild {
+            name,
+            failures_left,
+        })))
+    }
+
+    #[tokio::test]
+    async fn failed_kill_does_not_stop_the_others_and_is_retried() {
+        let second = slot("second", 0);
+        let mut slots = vec![slot("first", 1), Arc::clone(&second), slot("third", 1)];
+
+        let error = kill_children(&mut slots)
+            .await
+            .expect_err("a failed kill must be reported");
+        assert_eq!(error.to_string(), "first");
+        assert!(second.lock().await.is_none(), "second child must be killed");
+        assert_eq!(slots.len(), 2, "failed children must stay tracked");
+
+        let statuses = kill_children(&mut slots)
+            .await
+            .expect("the retry must kill the remaining children");
+        assert_eq!(statuses.len(), 2);
+        assert!(slots.is_empty());
+    }
 }
