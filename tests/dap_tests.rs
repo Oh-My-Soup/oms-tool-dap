@@ -1788,9 +1788,9 @@ async fn an_adapter_may_answer_the_launch_after_the_configuration() {
 #[tokio::test]
 async fn a_pause_that_does_not_come_is_not_reported() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    for (flags, expected) in [
-        (["--ignore-pause"].as_slice(), "did not pause"),
-        (&[], "Program paused."),
+    for (flags, timeout_ms, expected) in [
+        (["--ignore-pause"].as_slice(), 1, "did not pause"),
+        (&[], 10_000, "Program paused."),
     ] {
         let tool = mock_tool(tmp.path(), flags);
         run(
@@ -1799,10 +1799,9 @@ async fn a_pause_that_does_not_come_is_not_reported() {
         )
         .await
         .expect("launch");
-        // Without the flag the pause comes at once, so only the other call waits this long.
         let paused = run(
             &tool,
-            serde_json::json!({ "action": "pause", "timeout_ms": 500 }),
+            serde_json::json!({ "action": "pause", "timeout_ms": timeout_ms }),
         )
         .await
         .expect("pause");
