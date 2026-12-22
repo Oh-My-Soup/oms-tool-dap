@@ -183,6 +183,10 @@ impl DebugActionClassification {
 ///   `set_instruction_breakpoint`, `continue`, `step_over`, `step_in`, `step_out`, `pause`,
 ///   `write_memory`, `custom_request`, `disconnect`, `terminate`):
 ///   `SchedulingClass::Exec`, `ApprovalSeverity::High`, `requires_debug_control = true`.
+#[expect(
+    clippy::expect_used,
+    reason = "handle ids are built from non-empty static constants, so construction cannot fail"
+)]
 pub fn classify_debug_action(
     action: DebugAction,
     eval_context: Option<DapEvaluateContext>,
@@ -354,9 +358,9 @@ pub fn authorize_debug_action_from_specs(
                 allowed_program_handles,
                 allow_network,
             } => {
-                let matches_debug = allowed_program_handles.iter().any(|h| {
+                let matches_debug = allowed_program_handles.iter().any(|handle| {
                     matches!(
-                        h.as_str(),
+                        handle.as_str(),
                         DEBUG_CONTROL_HANDLE | DAP_ADAPTER_PROGRAM_HANDLE
                     )
                 });
@@ -515,6 +519,10 @@ impl DapAdapterPrincipal {
         if self.is_revoked() {
             drop(guard);
             if let Some(mut child) = child_slot.lock().await.take() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup; the caller receives the Revoked error either way"
+                )]
                 let _ = child.kill_tree().await;
             }
             return Err(DapError::Revoked {
@@ -535,8 +543,8 @@ impl DapAdapterPrincipal {
         let mut statuses = Vec::with_capacity(slots.len());
         for slot in slots {
             if let Some(mut child) = slot.lock().await.take() {
-                let status = child.kill_tree().await.map_err(|e| {
-                    DapError::Io(format!("kill_tree failed during DAP revocation: {e}"))
+                let status = child.kill_tree().await.map_err(|error| {
+                    DapError::Io(format!("kill_tree failed during DAP revocation: {error}"))
                 })?;
                 statuses.push(status);
             }
@@ -608,11 +616,11 @@ impl DapWorkspaceRoot {
             });
         }
 
-        let p = Path::new(trimmed);
-        let candidate = if p.is_absolute() {
-            normalize_abs_no_parent(p, raw)?
+        let path = Path::new(trimmed);
+        let candidate = if path.is_absolute() {
+            normalize_abs_no_parent(path, raw)?
         } else {
-            let rel = normalize_rel_no_parent(p, raw)?;
+            let rel = normalize_rel_no_parent(path, raw)?;
             self.lexical_root.join(rel)
         };
 
@@ -738,13 +746,13 @@ fn verify_no_symlink_escape(
     label: &str,
 ) -> Result<(), DapError> {
     let mut cursor: Option<&Path> = Some(candidate);
-    while let Some(p) = cursor {
-        if p == effective_root || p == canonical_root {
+    while let Some(ancestor) = cursor {
+        if ancestor == effective_root || ancestor == canonical_root {
             break;
         }
-        match std::fs::symlink_metadata(p) {
+        match std::fs::symlink_metadata(ancestor) {
             Ok(meta) => {
-                let canon = std::fs::canonicalize(p).map_err(|e| {
+                let canon = std::fs::canonicalize(ancestor).map_err(|error| {
                     let kind = if meta.file_type().is_symlink() {
                         "dangling or unresolvable symlink"
                     } else {
@@ -752,7 +760,7 @@ fn verify_no_symlink_escape(
                     };
                     DapError::OutsideWorkspace {
                         target: label.to_owned(),
-                        reason: format!("{kind} `{}`: {e}", p.display()),
+                        reason: format!("{kind} `{}`: {error}", ancestor.display()),
                     }
                 })?;
                 if !canon.starts_with(canonical_root) {
@@ -760,7 +768,7 @@ fn verify_no_symlink_escape(
                         target: label.to_owned(),
                         reason: format!(
                             "symlink escapes workspace root (`{}` -> `{}`)",
-                            p.display(),
+                            ancestor.display(),
                             canon.display()
                         ),
                     });
@@ -770,11 +778,11 @@ fn verify_no_symlink_escape(
             Err(err) => {
                 return Err(DapError::OutsideWorkspace {
                     target: label.to_owned(),
-                    reason: format!("failed inspecting path `{}`: {err}", p.display()),
+                    reason: format!("failed inspecting path `{}`: {err}", ancestor.display()),
                 });
             }
         }
-        cursor = p.parent();
+        cursor = ancestor.parent();
     }
     Ok(())
 }

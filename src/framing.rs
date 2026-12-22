@@ -45,7 +45,7 @@ pub enum DapWireMessage {
 /// Encode a [`DapWireMessage`] as `Content-Length: <N>\r\n\r\n<UTF-8 JSON>`.
 pub fn encode_dap_frame(msg: &DapWireMessage, max_frame_bytes: usize) -> Result<Vec<u8>, DapError> {
     let body = serde_json::to_vec(msg)
-        .map_err(|e| DapError::Framing(format!("failed serializing DAP message: {e}")))?;
+        .map_err(|error| DapError::Framing(format!("failed serializing DAP message: {error}")))?;
     if body.len() > max_frame_bytes {
         return Err(DapError::FrameTooLarge {
             content_length: body.len() as u64,
@@ -72,11 +72,11 @@ where
     writer
         .write_all(&frame)
         .await
-        .map_err(|e| DapError::Io(format!("failed writing DAP frame: {e}")))?;
+        .map_err(|error| DapError::Io(format!("failed writing DAP frame: {error}")))?;
     writer
         .flush()
         .await
-        .map_err(|e| DapError::Io(format!("failed flushing DAP frame: {e}")))?;
+        .map_err(|error| DapError::Io(format!("failed flushing DAP frame: {error}")))?;
     Ok(())
 }
 
@@ -95,7 +95,7 @@ where
     };
 
     let header_str = std::str::from_utf8(&header_bytes)
-        .map_err(|e| DapError::Framing(format!("non-UTF-8 DAP header block: {e}")))?;
+        .map_err(|error| DapError::Framing(format!("non-UTF-8 DAP header block: {error}")))?;
     let content_length = parse_content_length(header_str)?;
 
     // Enforce frame cap BEFORE allocating any payload buffer!
@@ -111,14 +111,14 @@ where
     })?;
 
     let mut body = vec![0u8; body_len];
-    reader.read_exact(&mut body).await.map_err(|e| {
+    reader.read_exact(&mut body).await.map_err(|error| {
         DapError::TransportClosed(format!(
-            "EOF or I/O error while reading {body_len}-byte DAP body: {e}"
+            "EOF or I/O error while reading {body_len}-byte DAP body: {error}"
         ))
     })?;
 
     let msg: DapWireMessage = serde_json::from_slice(&body)
-        .map_err(|e| DapError::Framing(format!("invalid DAP JSON message: {e}")))?;
+        .map_err(|error| DapError::Framing(format!("invalid DAP JSON message: {error}")))?;
     Ok(Some(msg))
 }
 
@@ -134,7 +134,7 @@ where
         let available = reader
             .fill_buf()
             .await
-            .map_err(|e| DapError::Io(format!("failed reading DAP stdout: {e}")))?;
+            .map_err(|error| DapError::Io(format!("failed reading DAP stdout: {error}")))?;
 
         if available.is_empty() {
             if buf.is_empty() {
@@ -151,7 +151,7 @@ where
                 return Err(DapError::HeaderTooLarge { max_header_bytes });
             }
             buf.push(byte);
-            if buf.len() >= 4 && buf[buf.len() - 4..] == *b"\r\n\r\n" {
+            if buf.ends_with(b"\r\n\r\n") {
                 reader.consume(idx + 1);
                 buf.truncate(buf.len() - 4);
                 return Ok(Some(buf));
@@ -183,7 +183,7 @@ pub fn parse_content_length(header_block: &str) -> Result<u64, DapError> {
                 ));
             }
             let digits = val.trim();
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(DapError::Framing(format!(
                     "invalid Content-Length value `{digits}`"
                 )));

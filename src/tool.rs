@@ -315,7 +315,7 @@ impl DapTool {
                     "oms-tool-dap-s{}",
                     invocation.session_id.as_u64()
                 ))
-                .map_err(|e| DapError::InvalidArgument(e.to_string()))?;
+                .map_err(|error| DapError::InvalidArgument(error.to_string()))?;
                 let requested =
                     classification.required_kernel_capability_set(self.config.workspace_scope);
                 let principal = DapAdapterPrincipal::attenuate(
@@ -340,7 +340,7 @@ impl DapTool {
                     "oms-tool-dap-s{}",
                     invocation.session_id.as_u64()
                 ))
-                .map_err(|e| DapError::InvalidArgument(e.to_string()))?;
+                .map_err(|error| DapError::InvalidArgument(error.to_string()))?;
                 let requested =
                     classification.required_kernel_capability_set(self.config.workspace_scope);
                 let principal = DapAdapterPrincipal::attenuate(
@@ -358,22 +358,22 @@ impl DapTool {
     }
 }
 
-fn format_summary_lines(s: &DapSessionSummary) -> Vec<String> {
+fn format_summary_lines(summary: &DapSessionSummary) -> Vec<String> {
     let mut lines = vec![format!(
         "Session `{}` [{}] (adapter={})",
-        s.session_id,
-        s.status.as_str(),
-        s.adapter
+        summary.session_id,
+        summary.status.as_str(),
+        summary.adapter
     )];
-    if let Some(ref prog) = s.program {
+    if let Some(ref prog) = summary.program {
         lines.push(format!("Program: {prog}"));
     }
-    if let Some(ref reason) = s.stop_reason {
+    if let Some(ref reason) = summary.stop_reason {
         lines.push(format!(
             "Stopped: reason={reason}{}",
-            s.thread_id
-                .map(|t| format!(", thread={t}"))
-                .unwrap_or_default()
+            summary
+                .thread_id
+                .map_or_default(|tid| format!(", thread={tid}"))
         ));
     }
     lines
@@ -394,8 +394,7 @@ fn format_continue_outcome(outcome: &DapContinueOutcome, verb: &str) -> String {
             outcome
                 .snapshot
                 .exit_code
-                .map(|c| format!(" with exit code {c}"))
-                .unwrap_or_default()
+                .map_or_default(|code| format!(" with exit code {code}"))
         ));
     }
     lines.join("\n")
@@ -403,6 +402,10 @@ fn format_continue_outcome(outcome: &DapContinueOutcome, verb: &str) -> String {
 
 #[async_trait]
 impl Tool for DapTool {
+    #[expect(
+        clippy::expect_used,
+        reason = "the resource handle ids are non-empty compile-time constants"
+    )]
     fn descriptor(&self) -> ToolDescriptor {
         let adapter_handle =
             ResourceHandleId::new(DAP_ADAPTER_PROGRAM_HANDLE).expect("static handle valid");
@@ -525,7 +528,9 @@ impl Tool for DapTool {
         }
 
         let input: DapToolInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| SdkError::InvalidArgument(format!("invalid debug tool arguments: {e}")))?;
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid debug tool arguments: {error}"))
+            })?;
 
         let eval_ctx = if input.action == DebugAction::Evaluate {
             Some(
@@ -543,10 +548,9 @@ impl Tool for DapTool {
         let mgr = self.get_or_init_manager().await?;
         let caller = invocation.session_id;
         let dap_sid = input.session_id.as_deref();
-        let wait_timeout = input
-            .timeout_ms
-            .map(|ms| Duration::from_millis(ms.max(1)))
-            .unwrap_or(self.config.request_timeout);
+        let wait_timeout = input.timeout_ms.map_or(self.config.request_timeout, |ms| {
+            Duration::from_millis(ms.max(1))
+        });
 
         ctx.progress
             .emit(
@@ -817,8 +821,8 @@ impl Tool for DapTool {
                 if threads.is_empty() {
                     lines.push("(none)".to_owned());
                 } else {
-                    for t in &threads {
-                        lines.push(format!("- {}: {}", t.id, t.name));
+                    for thread in &threads {
+                        lines.push(format!("- {}: {}", thread.id, thread.name));
                     }
                 }
                 Ok(build_dap_output(
@@ -839,15 +843,15 @@ impl Tool for DapTool {
                 if frames.is_empty() {
                     lines.push("(empty)".to_owned());
                 } else {
-                    for f in &frames {
-                        let loc = f
+                    for frame in &frames {
+                        let loc = frame
                             .source
                             .as_ref()
-                            .and_then(|s| s.path.as_deref().or(s.name.as_deref()))
+                            .and_then(|source| source.path.as_deref().or(source.name.as_deref()))
                             .unwrap_or("<unknown>");
                         lines.push(format!(
                             "- #{} {} @ {}:{}:{}",
-                            f.id, f.name, loc, f.line, f.column
+                            frame.id, frame.name, loc, frame.line, frame.column
                         ));
                     }
                 }
@@ -865,10 +869,10 @@ impl Tool for DapTool {
                 let frame_id = input.frame_id.unwrap_or(100);
                 let (snapshot, scopes) = mgr.scopes(caller, dap_sid, frame_id).await?;
                 let mut lines = vec!["Scopes:".to_owned()];
-                for s in &scopes {
+                for scope in &scopes {
                     lines.push(format!(
                         "- {}: ref={}, expensive={}",
-                        s.name, s.variables_reference, s.expensive
+                        scope.name, scope.variables_reference, scope.expensive
                     ));
                 }
                 Ok(build_dap_output(
@@ -889,15 +893,15 @@ impl Tool for DapTool {
                 })?;
                 let (snapshot, variables) = mgr.variables(caller, dap_sid, var_ref).await?;
                 let mut lines = vec!["Variables:".to_owned()];
-                for v in &variables {
+                for variable in &variables {
                     lines.push(format!(
                         "- {} = {}{}",
-                        v.name,
-                        v.value,
-                        v.r#type
+                        variable.name,
+                        variable.value,
+                        variable
+                            .r#type
                             .as_ref()
-                            .map(|t| format!(" ({t})"))
-                            .unwrap_or_default()
+                            .map_or_default(|ty| format!(" ({ty})"))
                     ));
                 }
                 Ok(build_dap_output(
@@ -981,7 +985,7 @@ impl Tool for DapTool {
                     .data
                     .as_deref()
                     .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-                    .map_or(0, |b| b.len());
+                    .map_or(0, |bytes| bytes.len());
                 let text = format!(
                     "Memory at {}: {} readable byte(s)",
                     mem.address, decoded_len
@@ -1001,12 +1005,13 @@ impl Tool for DapTool {
             DebugAction::LoadedSources => {
                 let (snapshot, sources) = mgr.loaded_sources(caller, dap_sid).await?;
                 let mut lines = vec!["Loaded sources:".to_owned()];
-                for s in &sources {
+                for source in &sources {
                     lines.push(format!(
                         "- {}",
-                        s.path
+                        source
+                            .path
                             .as_deref()
-                            .or(s.name.as_deref())
+                            .or(source.name.as_deref())
                             .unwrap_or("<unknown>")
                     ));
                 }
@@ -1025,8 +1030,8 @@ impl Tool for DapTool {
                     .modules(caller, dap_sid, input.start_module, input.module_count)
                     .await?;
                 let mut lines = vec!["Modules:".to_owned()];
-                for m in &modules {
-                    lines.push(format!("- {}: {}", m.id, m.name));
+                for module in &modules {
+                    lines.push(format!("- {}: {}", module.id, module.name));
                 }
                 Ok(build_dap_output(
                     lines.join("\n"),
@@ -1063,12 +1068,12 @@ impl Tool for DapTool {
                 } else {
                     sessions
                         .iter()
-                        .map(|s| {
+                        .map(|summary| {
                             format!(
                                 "{}: {} (adapter={})",
-                                s.session_id,
-                                s.status.as_str(),
-                                s.adapter
+                                summary.session_id,
+                                summary.status.as_str(),
+                                summary.adapter
                             )
                         })
                         .collect::<Vec<_>>()
@@ -1094,7 +1099,9 @@ impl Tool for DapTool {
             DebugAction::Terminate => {
                 let snapshot = mgr.terminate(caller, dap_sid).await?;
                 let text = match snapshot {
-                    Some(ref s) => format!("Terminated debug session `{}`.", s.session_id),
+                    Some(ref summary) => {
+                        format!("Terminated debug session `{}`.", summary.session_id)
+                    }
                     None => "No debug session to terminate.".to_owned(),
                 };
                 Ok(build_dap_output(

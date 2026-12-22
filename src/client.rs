@@ -121,21 +121,23 @@ impl LiveDapRuntimeState {
             "stopped" => {
                 self.status = DapSessionStatus::Stopped;
                 self.stop_epoch = self.stop_epoch.saturating_add(1);
-                if let Some(ref b) = body {
-                    self.stop_reason = b.get("reason").and_then(Value::as_str).map(str::to_owned);
-                    self.stop_description = b
+                if let Some(ref payload) = body {
+                    self.stop_reason = payload
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    self.stop_description = payload
                         .get("description")
                         .and_then(Value::as_str)
-                        .or_else(|| b.get("text").and_then(Value::as_str))
+                        .or_else(|| payload.get("text").and_then(Value::as_str))
                         .map(str::to_owned);
-                    if let Some(tid) = b.get("threadId").and_then(Value::as_u64) {
+                    if let Some(tid) = payload.get("threadId").and_then(Value::as_u64) {
                         self.thread_id = Some(tid);
                     }
-                    self.hit_breakpoint_ids = b
+                    self.hit_breakpoint_ids = payload
                         .get("hitBreakpointIds")
                         .and_then(Value::as_array)
-                        .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
-                        .unwrap_or_default();
+                        .map_or_default(|arr| arr.iter().filter_map(Value::as_u64).collect());
                 }
             }
             "continued" => {
@@ -147,7 +149,7 @@ impl LiveDapRuntimeState {
             "output" => {
                 if let Some(text) = body
                     .as_ref()
-                    .and_then(|b| b.get("output"))
+                    .and_then(|payload| payload.get("output"))
                     .and_then(Value::as_str)
                 {
                     self.output_ring.push(text);
@@ -156,7 +158,7 @@ impl LiveDapRuntimeState {
             "exited" => {
                 if let Some(code) = body
                     .as_ref()
-                    .and_then(|b| b.get("exitCode"))
+                    .and_then(|payload| payload.get("exitCode"))
                     .and_then(Value::as_i64)
                 {
                     self.exit_code = Some(code);
@@ -228,7 +230,7 @@ impl LatchedDapFault {
 enum SupervisedAdapterProcess {
     Confined(Arc<Mutex<Option<ConfinedChild>>>),
     CleanEnv {
-        child: Mutex<Option<tokio::process::Child>>,
+        child: Box<Mutex<Option<tokio::process::Child>>>,
         pgid: Option<u32>,
     },
 }
@@ -301,6 +303,11 @@ impl DapClient {
 
     /// Spawn a DAP adapter subprocess in a dedicated process group (`setpgid(0, 0)`)
     /// with a sanitized environment (`env_clear` + explicit allowlist) and `kill_on_drop(true)`.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public async signature; callers await it inside the runtime it spawns on"
+    )]
     pub async fn spawn_clean_env<I, S>(
         adapter_name: impl Into<String>,
         cwd: &Path,
@@ -313,8 +320,8 @@ impl DapClient {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        if let Some(ref p) = principal {
-            p.check_active()?;
+        if let Some(ref active) = principal {
+            active.check_active()?;
         }
         let program_path: PathBuf = program.as_ref().to_path_buf();
         let mut std_cmd = std::process::Command::new(&program_path);
@@ -329,16 +336,16 @@ impl DapClient {
         if cwd.is_dir() {
             std_cmd.current_dir(cwd);
         }
-        for (k, v) in &config.allowed_env {
-            std_cmd.env(k, v);
+        for (key, value) in &config.allowed_env {
+            std_cmd.env(key, value);
         }
 
         let mut cmd = tokio::process::Command::from(std_cmd);
         cmd.kill_on_drop(true);
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|error| {
             DapError::Io(format!(
-                "failed spawning DAP adapter `{}`: {e}",
+                "failed spawning DAP adapter `{}`: {error}",
                 program_path.display()
             ))
         })?;
@@ -359,7 +366,7 @@ impl DapClient {
             stdout,
             pid,
             SupervisedAdapterProcess::CleanEnv {
-                child: Mutex::new(Some(child)),
+                child: Box::new(Mutex::new(Some(child))),
                 pgid: pid,
             },
         ))
@@ -428,12 +435,12 @@ impl DapClient {
         *self.capabilities.lock().await = caps;
     }
 
-    pub async fn with_runtime<F, T>(&self, f: F) -> T
+    pub async fn with_runtime<F, T>(&self, read: F) -> T
     where
         F: FnOnce(&LiveDapRuntimeState) -> T,
     {
         let guard = self.shared.runtime.lock().await;
-        f(&guard)
+        read(&guard)
     }
 
     pub async fn set_status(&self, status: DapSessionStatus) {
@@ -452,8 +459,8 @@ impl DapClient {
     }
 
     fn check_active(&self) -> Result<(), DapError> {
-        if let Some(ref p) = self.principal {
-            p.check_active()?;
+        if let Some(ref principal) = self.principal {
+            principal.check_active()?;
         }
         if self.disposed.load(Ordering::SeqCst) {
             return Err(DapError::TransportClosed(
@@ -472,6 +479,10 @@ impl DapClient {
 
     /// Send a DAP `request` (`seq`, `type: "request"`, `command`, `arguments`) and await its
     /// correlated `response` (`request_seq == seq`).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "request timeouts are far below u64::MAX milliseconds; only reported in the error"
+    )]
     pub async fn send_request(
         &self,
         command: &str,
@@ -501,8 +512,8 @@ impl DapClient {
         let write_res = {
             let mut guard = self.writer.lock().await;
             match *guard {
-                Some(ref mut w) => {
-                    tokio::time::timeout(timeout, write_dap_frame(w, &req, max_frame)).await
+                Some(ref mut pipe) => {
+                    tokio::time::timeout(timeout, write_dap_frame(pipe, &req, max_frame)).await
                 }
                 None => Ok(Err(DapError::TransportClosed(
                     "DAP stdin pipe is closed".to_owned(),
@@ -544,6 +555,14 @@ impl DapClient {
     }
 
     /// Wait until the `initialized` event has been received from the adapter.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "wait timeouts are far below u64::MAX milliseconds; only reported in the error"
+    )]
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "an elapsed wait is detected by the deadline check on the next pass"
+    )]
     pub async fn wait_for_initialized(&self, timeout: Duration) -> Result<(), DapError> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -567,6 +586,10 @@ impl DapClient {
     /// OR the session is already `Terminated`, bounded by `timeout`.
     ///
     /// Returns `(status, timed_out)`.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "an elapsed wait is detected by the deadline check on the next pass"
+    )]
     pub async fn wait_for_stop_or_terminate(
         &self,
         after_epoch: u64,
@@ -599,6 +622,10 @@ impl DapClient {
     }
 
     /// Send DAP `disconnect` (best effort), close pipes, and terminate & reap the adapter process tree.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the disconnect request and process kill are best-effort cleanup"
+    )]
     pub async fn disconnect_and_kill(&self, terminate_debuggee: bool) -> Result<(), DapError> {
         if !self.disposed.swap(true, Ordering::SeqCst) {
             let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -613,8 +640,8 @@ impl DapClient {
                 })),
             };
             let _ = tokio::time::timeout(Duration::from_millis(800), async {
-                if let Some(ref mut w) = *self.writer.lock().await {
-                    let _ = write_dap_frame(w, &req, self.config.max_frame_bytes).await;
+                if let Some(ref mut pipe) = *self.writer.lock().await {
+                    let _ = write_dap_frame(pipe, &req, self.config.max_frame_bytes).await;
                 }
                 let _ = rx.await;
             })
@@ -628,18 +655,18 @@ impl DapClient {
         match &self.process {
             SupervisedAdapterProcess::Confined(slot) => {
                 if let Some(mut child) = slot.lock().await.take() {
-                    child.kill_tree().await.map_err(|e| {
-                        DapError::Io(format!("ConfinedChild::kill_tree failed: {e}"))
+                    child.kill_tree().await.map_err(|error| {
+                        DapError::Io(format!("ConfinedChild::kill_tree failed: {error}"))
                     })?;
                 }
             }
             SupervisedAdapterProcess::CleanEnv { child, pgid } => {
-                if let Some(mut c) = child.lock().await.take() {
+                if let Some(mut adapter) = child.lock().await.take() {
                     if let Some(group_id) = *pgid {
                         signal_process_group_kill(group_id);
                     }
-                    let _ = c.kill().await;
-                    let _ = c.wait().await;
+                    let _ = adapter.kill().await;
+                    let _ = adapter.wait().await;
                 }
             }
         }
@@ -652,6 +679,10 @@ impl DapClient {
 }
 
 impl Drop for DapClient {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "drop cannot report a failed best-effort kill"
+    )]
     fn drop(&mut self) {
         match self.process {
             SupervisedAdapterProcess::Confined(ref slot) => {
@@ -663,11 +694,11 @@ impl Drop for DapClient {
             }
             SupervisedAdapterProcess::CleanEnv { ref child, pgid } => {
                 if let Ok(mut guard) = child.try_lock() {
-                    if let Some(ref mut c) = *guard {
+                    if let Some(ref mut adapter) = *guard {
                         if let Some(group_id) = pgid {
                             signal_process_group_kill(group_id);
                         }
-                        let _ = c.start_kill();
+                        let _ = adapter.start_kill();
                     }
                 }
             }
@@ -699,6 +730,10 @@ fn signal_process_group_kill(pgid: u32) {
     }
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a waiter that stopped listening or a closed adapter pipe needs no reply"
+)]
 async fn run_dap_reader_loop<R>(
     reader: R,
     writer: Arc<Mutex<Option<BoxAsyncWrite>>>,
@@ -756,8 +791,8 @@ async fn run_dap_reader_loop<R>(
                     ),
                     body: None,
                 };
-                if let Some(ref mut w) = *writer.lock().await {
-                    let _ = write_dap_frame(w, &deny_resp, max_frame_bytes).await;
+                if let Some(ref mut pipe) = *writer.lock().await {
+                    let _ = write_dap_frame(pipe, &deny_resp, max_frame_bytes).await;
                 }
             }
 

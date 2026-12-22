@@ -2,6 +2,7 @@
 //! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, §7 Phase 3).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
     os::unix::fs::symlink,
@@ -209,10 +210,10 @@ async fn test_1_live_stdio_dap_roundtrip_launch_breakpoint_inspect_eval_continue
         .buffered_events(oms_session, Some("debug-1"))
         .await
         .expect("buffered_events");
-    assert!(events.iter().any(|e| e.event == "initialized"));
-    assert!(events.iter().any(|e| e.event == "breakpoint"));
-    assert!(events.iter().any(|e| e.event == "output"));
-    assert!(events.iter().any(|e| e.event == "stopped"));
+    assert!(events.iter().any(|event| event.event == "initialized"));
+    assert!(events.iter().any(|event| event.event == "breakpoint"));
+    assert!(events.iter().any(|event| event.event == "output"));
+    assert!(events.iter().any(|event| event.event == "stopped"));
 
     // 4. threads
     let (_t_snap, threads) = mgr
@@ -353,7 +354,10 @@ async fn test_1_live_stdio_dap_roundtrip_launch_breakpoint_inspect_eval_continue
         wait_until_pid_gone(adapter_pid).await,
         "confined DAP adapter PID {adapter_pid} must be reaped after disconnect"
     );
-    assert!(mgr.list_sessions(oms_session).await.is_empty());
+    assert_eq!(
+        mgr.list_sessions(oms_session).await,
+        [] as [oms_tool_dap::DapSessionSummary; 0]
+    );
 }
 
 // ============================================================================
@@ -378,11 +382,11 @@ async fn test_2_action_classifier_and_oms_kernel_capability_admission() {
     ];
     for action in readonly_enums {
         assert!(is_readonly_action_name(action.as_str()));
-        let c = classify_debug_action(action, None);
-        assert!(c.is_read_only);
-        assert_eq!(c.scheduling_class, SchedulingClass::Read);
-        assert_eq!(c.approval_severity, ApprovalSeverity::Low);
-        assert!(!c.requires_debug_control);
+        let classification = classify_debug_action(action, None);
+        assert!(classification.is_read_only);
+        assert_eq!(classification.scheduling_class, SchedulingClass::Read);
+        assert_eq!(classification.approval_severity, ApprovalSeverity::Low);
+        assert!(!classification.requires_debug_control);
     }
 
     // 2. Verify `attach` is `SchedulingClass::Exec` + `ApprovalSeverity::Critical`!
@@ -422,11 +426,11 @@ async fn test_2_action_classifier_and_oms_kernel_capability_admission() {
     ];
     for action in exec_actions {
         assert!(!is_readonly_action_name(action.as_str()));
-        let c = classify_debug_action(action, None);
-        assert!(!c.is_read_only);
-        assert_eq!(c.scheduling_class, SchedulingClass::Exec);
-        assert_eq!(c.approval_severity, ApprovalSeverity::High);
-        assert!(c.requires_debug_control);
+        let classification = classify_debug_action(action, None);
+        assert!(!classification.is_read_only);
+        assert_eq!(classification.scheduling_class, SchedulingClass::Exec);
+        assert_eq!(classification.approval_severity, ApprovalSeverity::High);
+        assert!(classification.requires_debug_control);
     }
 
     // 5. Test `oms-kernel` capability check + live `DapTool` execution under Read-Only grant!
@@ -756,7 +760,10 @@ async fn test_4_multi_session_registry_bounded_output_ring_and_cross_session_iso
     .unwrap();
 
     assert_eq!(mgr.list_sessions(owner_1).await.len(), 2);
-    assert!(mgr.list_sessions(owner_2).await.is_empty());
+    assert_eq!(
+        mgr.list_sessions(owner_2).await,
+        [] as [oms_tool_dap::DapSessionSummary; 0]
+    );
 
     // Cross-OMS-session access to `sess-alpha` from `owner_2` MUST fail closed!
     let cross_err = mgr
@@ -922,8 +929,8 @@ async fn test_7_manifest_validation_and_zero_cap_confined_store_handshake() {
     let policy = ConfinementPolicy::new(dap_rpc_server_bin(), "oms-store-smoke:oms/tool-dap")
         .with_allow_network(false)
         .with_allow_subprocess(false);
-    assert!(policy.read_only_paths.is_empty());
-    assert!(policy.read_write_paths.is_empty());
+    assert_eq!(policy.read_only_paths, [] as [PathBuf; 0]);
+    assert_eq!(policy.read_write_paths, [] as [PathBuf; 0]);
 
     let mut child =
         spawn_confined(&policy, std::iter::empty::<&str>()).expect("spawn confined oms-tool-dap");

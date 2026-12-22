@@ -6,6 +6,7 @@
 //! subprocess syscalls so it runs cleanly inside `oms-confinement` (Landlock + seccomp-BPF).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::indexing_slicing, reason = "test code")]
 
 use std::{
     collections::BTreeMap,
@@ -28,9 +29,9 @@ struct MockAdapterState {
 
 impl MockAdapterState {
     fn alloc_seq(&mut self) -> u64 {
-        let s = self.next_seq;
+        let seq = self.next_seq;
         self.next_seq += 1;
-        s
+        seq
     }
 }
 
@@ -40,8 +41,8 @@ fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
 
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
             if !saw_any {
                 return Ok(None);
             }
@@ -55,9 +56,9 @@ fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
         if trimmed.is_empty() {
             break;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().ok();
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().ok();
             }
         }
     }
@@ -67,13 +68,13 @@ fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
     let val: Value = serde_json::from_slice(&body)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     Ok(Some(val))
 }
 
 fn write_frame<W: Write>(writer: &mut W, msg: &Value) -> io::Result<()> {
     let body = serde_json::to_vec(msg)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
     writer.write_all(&body)?;
     writer.flush()
@@ -94,8 +95,8 @@ fn send_response<W: Write>(
         "success": true,
         "command": command,
     });
-    if let Some(b) = body {
-        msg["body"] = b;
+    if let Some(payload) = body {
+        msg["body"] = payload;
     }
     write_frame(out, &msg)
 }
@@ -107,18 +108,18 @@ fn send_event<W: Write>(
     body: Value,
 ) -> io::Result<()> {
     let seq = state.alloc_seq();
-    let msg = json!({
+    let mut msg = json!({
         "seq": seq,
         "type": "event",
         "event": event,
-        "body": body,
     });
+    msg["body"] = body;
     write_frame(out, &msg)
 }
 
 fn handle_request<W: Write>(
     state: &mut MockAdapterState,
-    msg: Value,
+    msg: &Value,
     out: &mut W,
 ) -> io::Result<()> {
     if msg.get("type").and_then(Value::as_str) != Some("request") {
@@ -155,7 +156,7 @@ fn handle_request<W: Write>(
 
         "launch" => {
             if let Some(prog) = args.get("program").and_then(Value::as_str) {
-                state.program = prog.to_owned();
+                prog.clone_into(&mut state.program);
                 state.active_source = format!("{prog}.rs");
             }
             state.stop_on_entry = args
@@ -214,7 +215,7 @@ fn handle_request<W: Write>(
                 .and_then(Value::as_str)
                 .unwrap_or("src/main.rs")
                 .to_owned();
-            state.active_source = src_path.clone();
+            state.active_source.clone_from(&src_path);
 
             let req_bps = args
                 .get("breakpoints")
@@ -307,7 +308,7 @@ fn handle_request<W: Write>(
             let first_bp = state
                 .breakpoints
                 .values()
-                .flat_map(|v| v.iter())
+                .flat_map(|entries| entries.iter())
                 .next()
                 .copied();
 
@@ -663,7 +664,7 @@ fn main() {
     while !state.should_exit {
         match read_frame(&mut reader) {
             Ok(Some(msg)) => {
-                if handle_request(&mut state, msg, &mut writer).is_err() {
+                if handle_request(&mut state, &msg, &mut writer).is_err() {
                     break;
                 }
             }

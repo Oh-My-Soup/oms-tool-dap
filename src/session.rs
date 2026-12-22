@@ -102,7 +102,7 @@ impl ManagedDapSession {
                 program: self
                     .program
                     .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned()),
+                    .map(|path| path.to_string_lossy().into_owned()),
                 status: rt.status,
                 thread_id: rt.thread_id,
                 stop_reason: rt.stop_reason.clone(),
@@ -152,20 +152,17 @@ impl DapSessionManager {
     }
 
     fn allocate_session_id(&self, requested: Option<String>) -> Result<String, DapError> {
-        match requested {
-            Some(id) => {
-                let trimmed = id.trim();
-                if trimmed.is_empty() || trimmed.len() > 128 {
-                    return Err(DapError::InvalidArgument(
-                        "session_id must be 1..=128 bytes".to_owned(),
-                    ));
-                }
-                Ok(trimmed.to_owned())
+        if let Some(id) = requested {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 {
+                return Err(DapError::InvalidArgument(
+                    "session_id must be 1..=128 bytes".to_owned(),
+                ));
             }
-            None => {
-                let n = self.next_session_num.fetch_add(1, Ordering::Relaxed);
-                Ok(format!("dap-session-{n}"))
-            }
+            Ok(trimmed.to_owned())
+        } else {
+            let number = self.next_session_num.fetch_add(1, Ordering::Relaxed);
+            Ok(format!("dap-session-{number}"))
         }
     }
 
@@ -175,7 +172,7 @@ impl DapSessionManager {
         dap_session_id: Option<&str>,
     ) -> Result<Arc<ManagedDapSession>, DapError> {
         let key = match dap_session_id {
-            Some(k) => k.to_owned(),
+            Some(requested) => requested.to_owned(),
             None => self
                 .active_by_owner
                 .lock()
@@ -362,6 +359,10 @@ impl DapSessionManager {
         .await;
 
         if let Err(err) = start_res {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup; the launch error is the one to report"
+            )]
             let _ = client.disconnect_and_kill(true).await;
             return Err(err);
         }
@@ -467,6 +468,10 @@ impl DapSessionManager {
         .await;
 
         if let Err(err) = start_res {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup; the attach error is the one to report"
+            )]
             let _ = client.disconnect_and_kill(false).await;
             return Err(err);
         }
@@ -513,7 +518,7 @@ impl DapSessionManager {
         let desired_specs: Vec<DapSourceBreakpoint> = {
             let mut map = sess.source_breakpoints.lock().await;
             let entries = map.entry(resolved_file.clone()).or_default();
-            entries.retain(|b| b.line != line);
+            entries.retain(|entry| entry.line != line);
             entries.push(DapBreakpointRecord {
                 id: None,
                 verified: false,
@@ -522,13 +527,13 @@ impl DapSessionManager {
                 hit_condition: hit_condition.clone(),
                 message: None,
             });
-            entries.sort_by_key(|b| b.line);
+            entries.sort_by_key(|entry| entry.line);
             entries
                 .iter()
-                .map(|b| DapSourceBreakpoint {
-                    line: b.line,
-                    condition: b.condition.clone(),
-                    hit_condition: b.hit_condition.clone(),
+                .map(|entry| DapSourceBreakpoint {
+                    line: entry.line,
+                    condition: entry.condition.clone(),
+                    hit_condition: entry.hit_condition.clone(),
                 })
                 .collect()
         };
@@ -554,13 +559,13 @@ impl DapSessionManager {
         let desired_specs: Vec<DapSourceBreakpoint> = {
             let mut map = sess.source_breakpoints.lock().await;
             let entries = map.entry(resolved_file.clone()).or_default();
-            entries.retain(|b| b.line != line);
+            entries.retain(|entry| entry.line != line);
             entries
                 .iter()
-                .map(|b| DapSourceBreakpoint {
-                    line: b.line,
-                    condition: b.condition.clone(),
-                    hit_condition: b.hit_condition.clone(),
+                .map(|entry| DapSourceBreakpoint {
+                    line: entry.line,
+                    condition: entry.condition.clone(),
+                    hit_condition: entry.hit_condition.clone(),
                 })
                 .collect()
         };
@@ -583,8 +588,7 @@ impl DapSessionManager {
     ) -> Result<Vec<DapBreakpointRecord>, DapError> {
         let file_name = file
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string_lossy().into_owned());
         let body = sess
             .client
             .send_request(
@@ -610,20 +614,20 @@ impl DapSessionManager {
         for (idx, spec) in specs.iter().enumerate() {
             let resp_bp = raw_bps.get(idx);
             records.push(DapBreakpointRecord {
-                id: resp_bp.and_then(|v| v.get("id")).and_then(Value::as_u64),
+                id: resp_bp.and_then(|bp| bp.get("id")).and_then(Value::as_u64),
                 verified: resp_bp
-                    .and_then(|v| v.get("verified"))
+                    .and_then(|bp| bp.get("verified"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 line: resp_bp
-                    .and_then(|v| v.get("line"))
+                    .and_then(|bp| bp.get("line"))
                     .and_then(Value::as_u64)
-                    .and_then(|l| u32::try_from(l).ok())
+                    .and_then(|raw_line| u32::try_from(raw_line).ok())
                     .unwrap_or(spec.line),
                 condition: spec.condition.clone(),
                 hit_condition: spec.hit_condition.clone(),
                 message: resp_bp
-                    .and_then(|v| v.get("message"))
+                    .and_then(|bp| bp.get("message"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
             });
@@ -658,8 +662,8 @@ impl DapSessionManager {
 
         let desired = {
             let mut list = sess.instruction_breakpoints.lock().await;
-            list.retain(|b| {
-                !(b.instruction_reference == instruction_reference && b.offset == offset)
+            list.retain(|entry| {
+                !(entry.instruction_reference == instruction_reference && entry.offset == offset)
             });
             list.push(DapInstructionBreakpointRecord {
                 id: None,
@@ -675,12 +679,12 @@ impl DapSessionManager {
 
         let wire_bps: Vec<Value> = desired
             .iter()
-            .map(|b| {
+            .map(|entry| {
                 json!({
-                    "instructionReference": b.instruction_reference,
-                    "offset": b.offset,
-                    "condition": b.condition,
-                    "hitCondition": b.hit_condition,
+                    "instructionReference": entry.instruction_reference,
+                    "offset": entry.offset,
+                    "condition": entry.condition,
+                    "hitCondition": entry.hit_condition,
                 })
             })
             .collect();
@@ -702,15 +706,15 @@ impl DapSessionManager {
 
         let mut updated = Vec::with_capacity(desired.len());
         for (idx, item) in desired.into_iter().enumerate() {
-            let r = raw_bps.get(idx);
+            let response = raw_bps.get(idx);
             updated.push(DapInstructionBreakpointRecord {
-                id: r.and_then(|v| v.get("id")).and_then(Value::as_u64),
-                verified: r
-                    .and_then(|v| v.get("verified"))
+                id: response.and_then(|bp| bp.get("id")).and_then(Value::as_u64),
+                verified: response
+                    .and_then(|bp| bp.get("verified"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                message: r
-                    .and_then(|v| v.get("message"))
+                message: response
+                    .and_then(|bp| bp.get("message"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 ..item
@@ -834,7 +838,7 @@ impl DapSessionManager {
         let threads: Vec<DapThread> = body
             .get("threads")
             .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
+            .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
         Ok((sess.summary().await, threads))
     }
@@ -849,7 +853,7 @@ impl DapSessionManager {
     ) -> Result<(DapSessionSummary, Vec<DapStackFrame>), DapError> {
         let sess = self.resolve_session(caller, dap_session_id).await?;
         let tid = match thread_id {
-            Some(t) => t,
+            Some(requested) => requested,
             None => {
                 sess.client
                     .with_runtime(|rt| rt.thread_id.unwrap_or(1))
@@ -871,7 +875,7 @@ impl DapSessionManager {
         let frames: Vec<DapStackFrame> = body
             .get("stackFrames")
             .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
+            .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
         Ok((sess.summary().await, frames))
     }
@@ -891,7 +895,7 @@ impl DapSessionManager {
         let scopes: Vec<DapScope> = body
             .get("scopes")
             .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
+            .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
         Ok((sess.summary().await, scopes))
     }
@@ -915,7 +919,7 @@ impl DapSessionManager {
         let vars: Vec<DapVariable> = body
             .get("variables")
             .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
+            .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
         Ok((sess.summary().await, vars))
     }
@@ -947,12 +951,17 @@ impl DapSessionManager {
                 None,
             )
             .await?;
-        let eval: DapEvaluateResponse = serde_json::from_value(body)
-            .map_err(|e| DapError::Protocol(format!("invalid DAP evaluate response: {e}")))?;
+        let eval: DapEvaluateResponse = serde_json::from_value(body).map_err(|error| {
+            DapError::Protocol(format!("invalid DAP evaluate response: {error}"))
+        })?;
         Ok((sess.summary().await, eval))
     }
 
     /// Read-only `disassemble` inspection.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public signature mirroring the DAP `disassemble` arguments"
+    )]
     pub async fn disassemble(
         &self,
         caller: SessionId,
@@ -981,7 +990,7 @@ impl DapSessionManager {
         let instructions: Vec<DapDisassembledInstruction> = body
             .get("instructions")
             .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
+            .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
         Ok((sess.summary().await, instructions))
     }
@@ -1008,8 +1017,9 @@ impl DapSessionManager {
                 None,
             )
             .await?;
-        let mem: DapReadMemoryResponse = serde_json::from_value(body)
-            .map_err(|e| DapError::Protocol(format!("invalid DAP readMemory response: {e}")))?;
+        let mem: DapReadMemoryResponse = serde_json::from_value(body).map_err(|error| {
+            DapError::Protocol(format!("invalid DAP readMemory response: {error}"))
+        })?;
         Ok((sess.summary().await, mem))
     }
 
@@ -1027,7 +1037,7 @@ impl DapSessionManager {
         let sources: Vec<DapSource> = body
             .get("sources")
             .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
+            .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
         Ok((sess.summary().await, sources))
     }
@@ -1055,7 +1065,7 @@ impl DapSessionManager {
         let modules: Vec<DapModule> = body
             .get("modules")
             .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
+            .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
         Ok((sess.summary().await, modules))
     }
@@ -1106,12 +1116,12 @@ impl DapSessionManager {
             .lock()
             .await
             .values()
-            .filter(|s| s.owner_oms_session == caller)
+            .filter(|session| session.owner_oms_session == caller)
             .cloned()
             .collect();
         let mut out = Vec::with_capacity(owned.len());
-        for s in owned {
-            out.push(s.summary().await);
+        for session in owned {
+            out.push(session.summary().await);
         }
         out
     }
@@ -1123,11 +1133,15 @@ impl DapSessionManager {
         dap_session_id: Option<&str>,
     ) -> Result<Option<DapSessionSummary>, DapError> {
         let sess = match self.resolve_session(caller, dap_session_id).await {
-            Ok(s) => s,
+            Ok(found) => found,
             Err(DapError::SessionNotFound(_)) => return Ok(None),
             Err(other) => return Err(other),
         };
         if sess.client.capabilities().await.supports_terminate_request {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "`terminate` is advisory; the disconnect below kills the adapter"
+            )]
             let _ = sess
                 .client
                 .send_request(
@@ -1165,8 +1179,8 @@ impl DapSessionManager {
                 .lock()
                 .await
                 .values()
-                .find(|s| s.owner_oms_session == caller)
-                .map(|s| s.dap_session_id.clone());
+                .find(|session| session.owner_oms_session == caller)
+                .map(|session| session.dap_session_id.clone());
             if let Some(next_id) = next_active {
                 active_guard.insert(caller, next_id);
             }
@@ -1184,8 +1198,12 @@ impl DapSessionManager {
             list
         };
         self.active_by_owner.lock().await.clear();
-        for s in drained {
-            let _ = s.client.disconnect_and_kill(true).await;
+        for session in drained {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "shutdown is best-effort; one failure must not stop the others"
+            )]
+            let _ = session.client.disconnect_and_kill(true).await;
         }
     }
 }
@@ -1196,7 +1214,7 @@ fn validate_attach_host(raw: &str) -> Result<(), DapError> {
             "attach `host` must be 1..=255 characters".to_owned(),
         ));
     }
-    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         return Err(DapError::InvalidArgument(
             "attach `host` must not contain whitespace or control characters".to_owned(),
         ));
@@ -1208,7 +1226,7 @@ fn validate_attach_host(raw: &str) -> Result<(), DapError> {
     }
     if !raw
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | ':' | '[' | ']'))
     {
         return Err(DapError::InvalidArgument(format!(
             "attach `host` `{raw}` contains forbidden characters"

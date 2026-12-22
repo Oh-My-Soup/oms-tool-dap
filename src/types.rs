@@ -38,6 +38,10 @@ impl DapSessionStatus {
 /// Negotiated adapter capability flags returned by DAP `initialize`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag mirrors an independent capability of the DAP `initialize` response"
+)]
 pub struct DapCapabilities {
     #[serde(default)]
     pub supports_configuration_done_request: bool,
@@ -193,13 +197,13 @@ impl DapEvaluateContext {
 
     /// Parse context string (defaults to [`Self::Repl`] when omitted, matching upstream `debug.ts`).
     pub fn parse_opt(raw: Option<&str>) -> Result<Self, String> {
-        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        match raw.map(str::trim).filter(|value| !value.is_empty()) {
             None => Ok(Self::Repl),
-            Some(s) if s.eq_ignore_ascii_case("repl") => Ok(Self::Repl),
-            Some(s) if s.eq_ignore_ascii_case("watch") => Ok(Self::Watch),
-            Some(s) if s.eq_ignore_ascii_case("hover") => Ok(Self::Hover),
-            Some(s) if s.eq_ignore_ascii_case("variables") => Ok(Self::Variables),
-            Some(s) if s.eq_ignore_ascii_case("clipboard") => Ok(Self::Clipboard),
+            Some(value) if value.eq_ignore_ascii_case("repl") => Ok(Self::Repl),
+            Some(value) if value.eq_ignore_ascii_case("watch") => Ok(Self::Watch),
+            Some(value) if value.eq_ignore_ascii_case("hover") => Ok(Self::Hover),
+            Some(value) if value.eq_ignore_ascii_case("variables") => Ok(Self::Variables),
+            Some(value) if value.eq_ignore_ascii_case("clipboard") => Ok(Self::Clipboard),
             Some(other) => Err(format!(
                 "invalid evaluate context `{other}` (expected watch | repl | hover | variables | clipboard)"
             )),
@@ -345,6 +349,10 @@ impl BoundedOutputRing {
             while !text.is_char_boundary(start) {
                 start += 1;
             }
+            #[expect(
+                clippy::string_slice,
+                reason = "`start` was advanced to a char boundary no greater than `text.len()`"
+            )]
             let suffix = &text[start..];
             self.buffered_bytes = suffix.len();
             if !suffix.is_empty() {
@@ -369,8 +377,8 @@ impl BoundedOutputRing {
 
     pub fn snapshot_text(&self) -> String {
         let mut out = String::with_capacity(self.buffered_bytes);
-        for c in &self.chunks {
-            out.push_str(c);
+        for chunk in &self.chunks {
+            out.push_str(chunk);
         }
         out
     }
