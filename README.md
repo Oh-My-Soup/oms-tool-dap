@@ -23,7 +23,7 @@ You need to install a debug adapter, such as `lldb-dap`. None is bundled. The st
 
 ## Development
 
-Requires Rust 1.100.1. Clone `oms-contracts` and `oms-engine` next to this repo.
+Requires Rust 1.100.1. Clone `oms-contracts`, `oms-engine` and `oms-platform` next to this repo.
 
 ```bash
 cargo test

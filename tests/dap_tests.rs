@@ -12,7 +12,6 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use oms_confinement::{ConfinementPolicy, spawn_confined};
 use oms_contracts::{
     ApprovalSeverity, AuthorizationDomain, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock,
@@ -22,9 +21,8 @@ use oms_contracts::{
 };
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::{
-    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
-    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool, ToolExecutionContext,
-    default_handshake_info,
+    CancelSignal, DenyAllHostCapProxy, ProgressReporter, RpcToolClient, SdkError, Tool,
+    ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_dap::{
     DAP_TOOL_ID, DEBUG_READONLY_ACTIONS, DapAdapterPrincipal, DapClientConfig, DapError,
@@ -43,22 +41,9 @@ fn dap_rpc_server_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_oms-tool-dap"))
 }
 
-struct NoopHostProxy;
-
-#[async_trait]
-impl HostCapProxy for NoopHostProxy {
-    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
-        Err(SdkError::CapabilityDenied("unused in dap test".into()))
-    }
-
-    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
-        Err(SdkError::CapabilityDenied("unused in dap test".into()))
-    }
-}
-
 fn make_ctx(call_id: u64) -> ToolExecutionContext {
     ToolExecutionContext {
-        host_caps: Arc::new(NoopHostProxy),
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unused in dap test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
     }
@@ -984,7 +969,7 @@ async fn test_7_manifest_validation_and_zero_cap_confined_store_handshake() {
         child.inner_mut(),
         ConnectionEpoch::initial(),
         host_info,
-        Arc::new(NoopHostProxy),
+        Arc::new(DenyAllHostCapProxy::new("unused in dap test")),
         limits,
         WireDeadlines::default(),
     )
@@ -1042,7 +1027,7 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
         &mut child,
         ConnectionEpoch::new(7),
         host_info,
-        Arc::new(NoopHostProxy),
+        Arc::new(DenyAllHostCapProxy::new("unused in dap test")),
         limits,
         WireDeadlines::default(),
     )

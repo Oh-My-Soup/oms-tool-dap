@@ -4,17 +4,11 @@
 //! (RFC-0001 v5 §4.3, §4.4 Slot 3, R6, R15, Phase 3).
 
 use std::{
-    future::Future,
-    io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::ExitStatus,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
-use oms_confinement::{ConfinedChild, ConfinementPolicy};
+use oms_confinement::{ChildSlot, ConfinementPolicy, RevocableChildren, Revoked};
 use oms_contracts::{
     ApprovalSeverity, AuthorizationDomain, CapabilitySpec, FsConstraints, ResourceHandleId,
     SchedulingClass, SessionId,
@@ -23,8 +17,8 @@ use oms_kernel::{
     AuthorityLayers, CapFlags, CapabilitySet, KernelError, ResourceScope, admit_capability,
     delegate_capabilities,
 };
+use oms_platform_fs_safe::{WorkspaceBoundary, WorkspacePathError, check_path_text};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
 
 use crate::{error::DapError, types::DapEvaluateContext};
 
@@ -420,56 +414,11 @@ pub fn authorize_debug_action_from_specs(
     authorize_debug_action_with_kernel(classification, &layers, workspace_scope)
 }
 
-/// A child whose whole process tree can be killed. Tests implement it to make a kill fail.
-trait KillChild {
-    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send;
-}
-
-impl KillChild for ConfinedChild {
-    fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
-        self.kill_tree()
-    }
-}
-
-/// Kill the child in every slot, even after one fails, and return the first error.
-///
-/// `slots` keeps the children that could not be killed, so another call retries them.
-async fn kill_children<Child: KillChild>(
-    slots: &mut Vec<Arc<Mutex<Option<Child>>>>,
-) -> io::Result<Vec<ExitStatus>> {
-    let mut statuses = Vec::with_capacity(slots.len());
-    let mut failed = Vec::new();
-    let mut first_error = None;
-    for slot in &*slots {
-        let mut guard = slot.lock().await;
-        let Some(child) = guard.as_mut() else {
-            continue;
-        };
-        let outcome = child.kill().await;
-        match outcome {
-            Ok(status) => {
-                *guard = None;
-                statuses.push(status);
-            }
-            Err(error) => {
-                failed.push(Arc::clone(slot));
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
-        }
-    }
-    *slots = failed;
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(statuses),
-    }
-}
-
 /// Authority principal representing a spawned DAP debug adapter subprocess.
 ///
 /// Uses [`oms_kernel::delegate_capabilities`] to enforce transitive non-amplification and
-/// attaches [`ConfinedChild`] handles for immediate process-group termination on revocation.
+/// attaches [`oms_confinement::ConfinedChild`] handles for immediate process-group termination on
+/// revocation.
 #[derive(Debug)]
 pub struct DapAdapterPrincipal {
     pub adapter_id: String,
@@ -477,8 +426,7 @@ pub struct DapAdapterPrincipal {
     pub auth_domain: AuthorizationDomain,
     pub parent_caps: CapabilitySet,
     pub granted_caps: CapabilitySet,
-    revoked: AtomicBool,
-    attached_children: Mutex<Vec<Arc<Mutex<Option<ConfinedChild>>>>>,
+    children: RevocableChildren,
 }
 
 impl DapAdapterPrincipal {
@@ -523,13 +471,12 @@ impl DapAdapterPrincipal {
             auth_domain,
             parent_caps,
             granted_caps,
-            revoked: AtomicBool::new(false),
-            attached_children: Mutex::new(Vec::new()),
+            children: RevocableChildren::new(),
         })
     }
 
     pub fn is_revoked(&self) -> bool {
-        self.revoked.load(Ordering::SeqCst)
+        self.children.is_revoked()
     }
 
     pub fn check_active(&self) -> Result<(), DapError> {
@@ -566,27 +513,14 @@ impl DapAdapterPrincipal {
         Ok(())
     }
 
-    pub async fn attach_child(
-        &self,
-        child_slot: Arc<Mutex<Option<ConfinedChild>>>,
-    ) -> Result<(), DapError> {
-        let mut guard = self.attached_children.lock().await;
-        if self.is_revoked() {
-            drop(guard);
-            if let Some(mut child) = child_slot.lock().await.take() {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup; the caller receives the Revoked error either way"
-                )]
-                let _ = child.kill_tree().await;
-            }
-            return Err(DapError::Revoked {
+    pub async fn attach_child(&self, child_slot: ChildSlot) -> Result<(), DapError> {
+        self.children
+            .attach(child_slot)
+            .await
+            .map_err(|Revoked| DapError::Revoked {
                 adapter_id: self.adapter_id.clone(),
                 session_id: self.session_id,
-            });
-        }
-        guard.push(child_slot);
-        Ok(())
+            })
     }
 
     /// Revoke parent authority and kill the process tree of every attached adapter.
@@ -594,9 +528,7 @@ impl DapAdapterPrincipal {
     /// Every child is tried. If any kill fails, the first error is returned and the children
     /// that failed stay attached, so calling this again retries them.
     pub async fn revoke_parent(&self) -> Result<Vec<ExitStatus>, DapError> {
-        self.revoked.store(true, Ordering::SeqCst);
-        let mut slots = self.attached_children.lock().await;
-        kill_children(&mut slots).await.map_err(|error| {
+        self.children.revoke().await.map_err(|error| {
             DapError::Io(format!("kill_tree failed during DAP revocation: {error}"))
         })
     }
@@ -610,35 +542,18 @@ impl DapAdapterPrincipal {
 /// `launch.program`, `cwd`, and breakpoint source `file` paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DapWorkspaceRoot {
-    lexical_root: PathBuf,
-    canonical_root: Option<PathBuf>,
+    boundary: WorkspaceBoundary,
 }
 
 impl DapWorkspaceRoot {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, DapError> {
-        let raw = root.as_ref();
-        if !raw.is_absolute() {
-            return Err(DapError::InvalidArgument(format!(
-                "workspace_root `{}` must be an absolute path",
-                raw.display()
-            )));
-        }
-        let lexical_root = normalize_abs_no_parent(raw, "workspace_root")?;
-        let canonical_root = std::fs::canonicalize(&lexical_root).ok();
-        Ok(Self {
-            lexical_root,
-            canonical_root,
-        })
+        let boundary = WorkspaceBoundary::new(root.as_ref())
+            .map_err(|error| path_error(error, "workspace_root"))?;
+        Ok(Self { boundary })
     }
 
     pub fn as_path(&self) -> &Path {
-        &self.lexical_root
-    }
-
-    fn effective_canonical_root(&self) -> Option<PathBuf> {
-        self.canonical_root
-            .clone()
-            .or_else(|| std::fs::canonicalize(&self.lexical_root).ok())
+        self.boundary.as_path()
     }
 
     /// Resolve a relative or absolute path (for `launch.program`, `cwd`, or breakpoint `file`)
@@ -646,77 +561,10 @@ impl DapWorkspaceRoot {
     /// outside-workspace absolute paths (`/etc/passwd`), and symlinks (including dangling symlinks)
     /// escaping the workspace.
     pub fn resolve_contained_path(&self, raw: &str) -> Result<PathBuf, DapError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(DapError::InvalidArgument(
-                "path must not be empty".to_owned(),
-            ));
-        }
-        if trimmed.contains('\0') || trimmed.contains('\\') {
-            return Err(DapError::OutsideWorkspace {
-                target: raw.to_owned(),
-                reason: "NUL byte or backslash is forbidden".to_owned(),
-            });
-        }
-        if trimmed.starts_with('~') {
-            return Err(DapError::OutsideWorkspace {
-                target: raw.to_owned(),
-                reason: "home-directory tilde paths are outside workspace".to_owned(),
-            });
-        }
-
-        let path = Path::new(trimmed);
-        let candidate = if path.is_absolute() {
-            normalize_abs_no_parent(path, raw)?
-        } else {
-            let rel = normalize_rel_no_parent(path, raw)?;
-            self.lexical_root.join(rel)
-        };
-
-        let canon_root = self.effective_canonical_root();
-
-        let (effective_root, effective_path) = if candidate.starts_with(&self.lexical_root) {
-            (&self.lexical_root, candidate)
-        } else if let Some(ref cr) = canon_root {
-            if candidate.starts_with(cr) {
-                (cr, candidate)
-            } else {
-                return Err(DapError::OutsideWorkspace {
-                    target: raw.to_owned(),
-                    reason: format!(
-                        "resolved path `{}` is outside workspace `{}`",
-                        candidate.display(),
-                        self.lexical_root.display()
-                    ),
-                });
-            }
-        } else {
-            return Err(DapError::OutsideWorkspace {
-                target: raw.to_owned(),
-                reason: format!(
-                    "resolved path `{}` is outside workspace `{}`",
-                    candidate.display(),
-                    self.lexical_root.display()
-                ),
-            });
-        };
-
-        if let Some(ref cr) = canon_root {
-            verify_no_symlink_escape(&effective_path, effective_root, cr, raw)?;
-        }
-
-        let rel = effective_path.strip_prefix(effective_root).map_err(|_| {
-            DapError::OutsideWorkspace {
-                target: raw.to_owned(),
-                reason: "path is not beneath workspace root".to_owned(),
-            }
-        })?;
-
-        Ok(if rel.as_os_str().is_empty() {
-            self.lexical_root.clone()
-        } else {
-            self.lexical_root.join(rel)
-        })
+        let contained = check_path_text(raw)
+            .and_then(|text| self.boundary.resolve(Path::new(text)))
+            .map_err(|error| path_error(error, raw))?;
+        Ok(contained.absolute)
     }
 
     /// Resolve and validate `launch.program`: must lie strictly inside `workspace_root`
@@ -737,151 +585,20 @@ impl DapWorkspaceRoot {
     }
 }
 
-fn normalize_abs_no_parent(path: &Path, label: &str) -> Result<PathBuf, DapError> {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::RootDir => out.push("/"),
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                if seg == ".." {
-                    return Err(DapError::OutsideWorkspace {
-                        target: label.to_owned(),
-                        reason: "parent directory traversal `..` is forbidden".to_owned(),
-                    });
-                }
-                out.push(seg);
-            }
-            Component::ParentDir | Component::Prefix(_) => {
-                return Err(DapError::OutsideWorkspace {
-                    target: label.to_owned(),
-                    reason: "parent directory traversal `..` is forbidden".to_owned(),
-                });
-            }
+fn path_error(error: WorkspacePathError, target: &str) -> DapError {
+    let reason = match error {
+        WorkspacePathError::RootNotAbsolute { .. } | WorkspacePathError::Empty => {
+            return DapError::InvalidArgument(error.to_string());
         }
-    }
-    Ok(out)
-}
-
-fn normalize_rel_no_parent(path: &Path, label: &str) -> Result<PathBuf, DapError> {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                if seg == ".." {
-                    return Err(DapError::OutsideWorkspace {
-                        target: label.to_owned(),
-                        reason: "parent directory traversal `..` is forbidden".to_owned(),
-                    });
-                }
-                out.push(seg);
-            }
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(DapError::OutsideWorkspace {
-                    target: label.to_owned(),
-                    reason: "parent directory traversal `..` is forbidden".to_owned(),
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn verify_no_symlink_escape(
-    candidate: &Path,
-    effective_root: &Path,
-    canonical_root: &Path,
-    label: &str,
-) -> Result<(), DapError> {
-    let mut cursor: Option<&Path> = Some(candidate);
-    while let Some(ancestor) = cursor {
-        if ancestor == effective_root || ancestor == canonical_root {
-            break;
-        }
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(meta) => {
-                let canon = std::fs::canonicalize(ancestor).map_err(|error| {
-                    let kind = if meta.file_type().is_symlink() {
-                        "dangling or unresolvable symlink"
-                    } else {
-                        "failed canonicalizing path"
-                    };
-                    DapError::OutsideWorkspace {
-                        target: label.to_owned(),
-                        reason: format!("{kind} `{}`: {error}", ancestor.display()),
-                    }
-                })?;
-                if !canon.starts_with(canonical_root) {
-                    return Err(DapError::OutsideWorkspace {
-                        target: label.to_owned(),
-                        reason: format!(
-                            "symlink escapes workspace root (`{}` -> `{}`)",
-                            ancestor.display(),
-                            canon.display()
-                        ),
-                    });
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(DapError::OutsideWorkspace {
-                    target: label.to_owned(),
-                    reason: format!("failed inspecting path `{}`: {err}", ancestor.display()),
-                });
-            }
-        }
-        cursor = ancestor.parent();
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::future::ready;
-
-    use super::*;
-
-    struct FakeChild {
-        name: &'static str,
-        failures_left: u32,
-    }
-
-    impl KillChild for FakeChild {
-        fn kill(&mut self) -> impl Future<Output = io::Result<ExitStatus>> + Send {
-            ready(match self.failures_left.checked_sub(1) {
-                Some(left) => {
-                    self.failures_left = left;
-                    Err(io::Error::other(self.name))
-                }
-                None => Ok(ExitStatus::default()),
-            })
-        }
-    }
-
-    fn slot(name: &'static str, failures_left: u32) -> Arc<Mutex<Option<FakeChild>>> {
-        Arc::new(Mutex::new(Some(FakeChild {
-            name,
-            failures_left,
-        })))
-    }
-
-    #[tokio::test]
-    async fn failed_kill_does_not_stop_the_others_and_is_retried() {
-        let second = slot("second", 0);
-        let mut slots = vec![slot("first", 1), Arc::clone(&second), slot("third", 1)];
-
-        let error = kill_children(&mut slots)
-            .await
-            .expect_err("a failed kill must be reported");
-        assert_eq!(error.to_string(), "first");
-        assert!(second.lock().await.is_none(), "second child must be killed");
-        assert_eq!(slots.len(), 2, "failed children must stay tracked");
-
-        let statuses = kill_children(&mut slots)
-            .await
-            .expect("the retry must kill the remaining children");
-        assert_eq!(statuses.len(), 2);
-        assert!(slots.is_empty());
+        WorkspacePathError::OutsideRoot { path, root } => format!(
+            "resolved path `{}` is outside workspace `{}`",
+            path.display(),
+            root.display()
+        ),
+        other => other.to_string(),
+    };
+    DapError::OutsideWorkspace {
+        target: target.to_owned(),
+        reason,
     }
 }

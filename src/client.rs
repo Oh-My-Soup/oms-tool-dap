@@ -6,9 +6,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     ffi::OsStr,
-    os::unix::process::CommandExt,
-    path::{Path, PathBuf},
-    process::Stdio,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -16,7 +14,10 @@ use std::{
     time::Duration,
 };
 
-use oms_confinement::{ConfinedChild, ConfinementPolicy, spawn_confined};
+use oms_confinement::{
+    ConfinedChild, ConfinementPolicy, ProcessGroupChild, StdioConfig, StdioMode, spawn_clean_env,
+    spawn_confined,
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
@@ -229,9 +230,9 @@ impl LatchedDapFault {
 
 enum SupervisedAdapterProcess {
     Confined(Arc<Mutex<Option<ConfinedChild>>>),
+    /// Dropping the child kills its process group.
     CleanEnv {
-        child: Box<Mutex<Option<tokio::process::Child>>>,
-        pgid: Option<u32>,
+        child: Box<Mutex<Option<ProcessGroupChild>>>,
     },
     #[cfg(test)]
     FailingKill,
@@ -303,8 +304,8 @@ impl DapClient {
         ))
     }
 
-    /// Spawn a DAP adapter subprocess in a dedicated process group (`setpgid(0, 0)`)
-    /// with a sanitized environment (`env_clear` + explicit allowlist) and `kill_on_drop(true)`.
+    /// Spawn a DAP adapter subprocess in a dedicated process group (`setpgid(0, 0)`), which is
+    /// killed on drop, with a sanitized environment (`env_clear` + explicit allowlist).
     #[expect(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -325,27 +326,19 @@ impl DapClient {
         if let Some(ref active) = principal {
             active.check_active()?;
         }
-        let program_path: PathBuf = program.as_ref().to_path_buf();
-        let mut std_cmd = std::process::Command::new(&program_path);
-        std_cmd
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .env_clear()
-            .process_group(0);
-
-        if cwd.is_dir() {
-            std_cmd.current_dir(cwd);
-        }
-        for (key, value) in &config.allowed_env {
-            std_cmd.env(key, value);
-        }
-
-        let mut cmd = tokio::process::Command::from(std_cmd);
-        cmd.kill_on_drop(true);
-
-        let mut child = cmd.spawn().map_err(|error| {
+        let program_path = program.as_ref();
+        let mut child = spawn_clean_env(
+            program_path,
+            args,
+            cwd.is_dir().then_some(cwd),
+            &config.allowed_env,
+            StdioConfig::Custom {
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            },
+        )
+        .map_err(|error| {
             DapError::Io(format!(
                 "failed spawning DAP adapter `{}`: {error}",
                 program_path.display()
@@ -353,10 +346,10 @@ impl DapClient {
         })?;
 
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| {
+        let stdin = child.take_stdin().ok_or_else(|| {
             DapError::TransportClosed("spawned DAP adapter missing piped stdin".to_owned())
         })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
+        let stdout = child.take_stdout().ok_or_else(|| {
             DapError::TransportClosed("spawned DAP adapter missing piped stdout".to_owned())
         })?;
 
@@ -369,7 +362,6 @@ impl DapClient {
             pid,
             SupervisedAdapterProcess::CleanEnv {
                 child: Box::new(Mutex::new(Some(child))),
-                pgid: pid,
             },
         ))
     }
@@ -683,13 +675,9 @@ impl DapClient {
                     })?;
                 }
             }
-            SupervisedAdapterProcess::CleanEnv { child, pgid } => {
+            SupervisedAdapterProcess::CleanEnv { child } => {
                 if let Some(mut adapter) = child.lock().await.take() {
-                    if let Some(group_id) = *pgid {
-                        signal_process_group_kill(group_id);
-                    }
-                    let _ = adapter.kill().await;
-                    let _ = adapter.wait().await;
+                    let _ = adapter.kill_group().await;
                 }
             }
             #[cfg(test)]
@@ -711,50 +699,17 @@ impl Drop for DapClient {
         reason = "drop cannot report a failed best-effort kill"
     )]
     fn drop(&mut self) {
-        match self.process {
-            SupervisedAdapterProcess::Confined(ref slot) => {
-                if let Ok(mut guard) = slot.try_lock() {
-                    if let Some(ref mut child) = *guard {
-                        let _ = child.start_kill_tree();
-                    }
+        if let SupervisedAdapterProcess::Confined(slot) = &self.process {
+            if let Ok(mut guard) = slot.try_lock() {
+                if let Some(child) = guard.as_mut() {
+                    let _ = child.start_kill_tree();
                 }
             }
-            SupervisedAdapterProcess::CleanEnv { ref child, pgid } => {
-                if let Ok(mut guard) = child.try_lock() {
-                    if let Some(ref mut adapter) = *guard {
-                        if let Some(group_id) = pgid {
-                            signal_process_group_kill(group_id);
-                        }
-                        let _ = adapter.start_kill();
-                    }
-                }
-            }
-            #[cfg(test)]
-            SupervisedAdapterProcess::FailingKill => {}
         }
         if let Ok(mut guard) = self.reader_task.try_lock() {
             if let Some(handle) = guard.take() {
                 handle.abort();
             }
-        }
-    }
-}
-
-fn signal_process_group_kill(pgid: u32) {
-    if pgid == 0 {
-        return;
-    }
-    let target = format!("-{pgid}");
-    for bin in ["/usr/bin/kill", "/bin/kill", "kill"] {
-        if std::process::Command::new(bin)
-            .args(["-s", "KILL", "--", &target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok()
-        {
-            return;
         }
     }
 }
