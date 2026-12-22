@@ -33,8 +33,8 @@ const MAX_QUEUED_REPLIES: usize = 64;
 /// Requests of calls that may wait to be written. Further calls wait until there is room.
 const MAX_QUEUED_REQUESTS: usize = 64;
 
-/// How long the adapter may take to read an answer when [`MAX_QUEUED_REPLIES`] are waiting. After
-/// that it counts as one that does not read its input. Many requests at once are no fault.
+/// How long the adapter may take to read one answer before the connection is closed. The reader
+/// separately allows [`MAX_QUEUED_REPLIES`] answers to wait so bursts are not a fault.
 const FULL_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
@@ -108,19 +108,19 @@ async fn write_messages(
     mut pipe: BoxAsyncWrite,
     mut requests: mpsc::Receiver<Outgoing>,
     mut replies: mpsc::Receiver<Vec<u8>>,
+    reply_timeout: Duration,
 ) -> Result<(), DapError> {
     loop {
         tokio::select! {
-            Some(frame) = replies.recv() => write_encoded_frame(&mut pipe, &frame).await?,
+            Some(frame) = replies.recv() => {
+                write_frame(&mut pipe, &frame, reply_timeout).await?;
+            }
             Some(request) = requests.recv() => {
                 // Its call has reported the timeout, so the program must not go on much later.
                 if request.queued_at.elapsed() >= request.timeout {
                     continue;
                 }
-                let write = write_encoded_frame(&mut pipe, &request.frame);
-                tokio::time::timeout(request.timeout, write)
-                    .await
-                    .map_err(|_elapsed| pipe_closed())??;
+                write_frame(&mut pipe, &request.frame, request.timeout).await?;
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "the call may have been cancelled, and then nobody waits for this"
@@ -130,6 +130,16 @@ async fn write_messages(
             else => return Ok(()),
         }
     }
+}
+
+async fn write_frame(
+    pipe: &mut BoxAsyncWrite,
+    frame: &[u8],
+    timeout: Duration,
+) -> Result<(), DapError> {
+    tokio::time::timeout(timeout, write_encoded_frame(pipe, frame))
+        .await
+        .map_err(|_elapsed| pipe_closed())?
 }
 
 fn pipe_closed() -> DapError {
@@ -265,7 +275,7 @@ impl Connection {
                 clippy::let_underscore_must_use,
                 reason = "the calls see the closed pipe and report it"
             )]
-            let _ = write_messages(writer, requests, queued_replies).await;
+            let _ = write_messages(writer, requests, queued_replies, FULL_QUEUE_TIMEOUT).await;
         };
         tokio::join!(receive, write);
     }
@@ -402,5 +412,31 @@ impl PendingAnswer {
 impl Drop for PendingAnswer {
     fn drop(&mut self) {
         self.connection.lock_pending().remove(&self.seq);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn one_reply_closes_a_pipe_that_the_adapter_does_not_read() {
+        let (writer, _adapter) = duplex(1);
+        let (requests_tx, requests) = mpsc::channel::<Outgoing>(1);
+        let (replies_tx, replies) = mpsc::channel(1);
+        assert!(replies_tx.send(vec![b'x'; 64]).await.is_ok());
+        drop(requests_tx);
+        drop(replies_tx);
+
+        let error = write_messages(
+            Box::new(writer),
+            requests,
+            replies,
+            Duration::from_millis(10),
+        )
+        .await
+        .expect_err("the reply must not wait forever");
+        assert!(matches!(error, DapError::TransportClosed(_)), "{error:?}");
     }
 }
