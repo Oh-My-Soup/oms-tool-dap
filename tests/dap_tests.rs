@@ -1779,6 +1779,29 @@ async fn an_adapter_may_answer_the_launch_after_the_configuration() {
 }
 
 #[tokio::test]
+async fn a_refused_breakpoint_is_not_sent_again() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = mock_tool(tmp.path(), &[]);
+    run(&tool, launch_args("one")).await.expect("launch");
+    let set = |line: u32, condition: &str| {
+        run(
+            &tool,
+            serde_json::json!({
+                "action": "set_breakpoint", "file": "app", "line": line, "condition": condition
+            }),
+        )
+    };
+    set(3, "x ===").await.expect_err("an invalid condition");
+    let valid = set(5, "x == 1").await.expect("a valid breakpoint");
+    assert_eq!(
+        valid.details_json["breakpoints"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(valid.details_json["breakpoints"][0]["line"], 5);
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn a_session_id_is_given_only_once() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = mock_tool(tmp.path(), &[]);

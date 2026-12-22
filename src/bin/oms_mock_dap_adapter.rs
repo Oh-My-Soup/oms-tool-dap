@@ -103,6 +103,24 @@ fn send_response<W: Write>(
     write_frame(out, &msg)
 }
 
+fn send_refusal<W: Write>(
+    state: &mut MockAdapterState,
+    out: &mut W,
+    request_seq: u64,
+    command: &str,
+    message: &str,
+) -> io::Result<()> {
+    let refusal = json!({
+        "seq": state.alloc_seq(),
+        "type": "response",
+        "request_seq": request_seq,
+        "success": false,
+        "command": command,
+        "message": message,
+    });
+    write_frame(out, &refusal)
+}
+
 fn send_event<W: Write>(
     state: &mut MockAdapterState,
     out: &mut W,
@@ -231,6 +249,13 @@ fn handle_request<W: Write>(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            if req_bps
+                .iter()
+                .any(|bp| bp.get("condition") == Some(&json!("x ===")))
+            {
+                return send_refusal(state, out, request_seq, &command, "invalid condition");
+            }
+
             let mut stored = Vec::with_capacity(req_bps.len());
             let mut wire_bps = Vec::with_capacity(req_bps.len());
             for bp in req_bps {
@@ -653,16 +678,8 @@ fn handle_request<W: Write>(
         }
 
         other => {
-            let seq = state.alloc_seq();
-            let err_resp = json!({
-                "seq": seq,
-                "type": "response",
-                "request_seq": request_seq,
-                "success": false,
-                "command": other,
-                "message": format!("unsupported mock DAP command `{other}`"),
-            });
-            write_frame(out, &err_resp)?;
+            let message = format!("unsupported mock DAP command `{other}`");
+            send_refusal(state, out, request_seq, other, &message)?;
         }
     }
 

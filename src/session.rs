@@ -114,6 +114,9 @@ struct ManagedDapSession {
     client: Arc<DapClient>,
     source_breakpoints: Mutex<BTreeMap<PathBuf, Vec<DapBreakpointRecord>>>,
     instruction_breakpoints: Mutex<Vec<DapInstructionBreakpointRecord>>,
+    /// Held while a breakpoint is changed. A request replaces all breakpoints, so each change has to
+    /// know the result of the one before.
+    breakpoint_change: Mutex<()>,
 }
 
 impl ManagedDapSession {
@@ -485,6 +488,7 @@ impl DapSessionManager {
             client,
             source_breakpoints: Mutex::new(BTreeMap::new()),
             instruction_breakpoints: Mutex::new(Vec::new()),
+            breakpoint_change: Mutex::new(()),
         });
 
         let started = async {
@@ -775,6 +779,7 @@ mod tests {
             client: Arc::new(client),
             source_breakpoints: Mutex::new(BTreeMap::new()),
             instruction_breakpoints: Mutex::new(Vec::new()),
+            breakpoint_change: Mutex::new(()),
         });
         mgr.register_session(&session).await.expect("a free ID");
     }

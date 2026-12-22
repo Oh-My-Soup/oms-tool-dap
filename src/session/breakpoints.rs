@@ -33,31 +33,16 @@ impl DapSessionManager {
         let resolved_file = self.workspace.resolve_contained_path(raw_file)?;
         let sess = self.resolve_session(caller, dap_session_id).await?;
 
-        let desired_specs: Vec<DapSourceBreakpoint> = {
-            let mut map = sess.source_breakpoints.lock().await;
-            let entries = map.entry(resolved_file.clone()).or_default();
-            entries.retain(|entry| entry.line != line);
-            entries.push(DapBreakpointRecord {
-                id: None,
-                verified: false,
-                line,
-                condition: condition.clone(),
-                hit_condition: hit_condition.clone(),
-                message: None,
-            });
-            entries.sort_by_key(|entry| entry.line);
-            entries
-                .iter()
-                .map(|entry| DapSourceBreakpoint {
-                    line: entry.line,
-                    condition: entry.condition.clone(),
-                    hit_condition: entry.hit_condition.clone(),
-                })
-                .collect()
-        };
-
         let records = self
-            .sync_source_breakpoints(&sess, &resolved_file, &desired_specs)
+            .change_source_breakpoints(&sess, &resolved_file, |entries| {
+                entries.retain(|entry| entry.line != line);
+                entries.push(DapSourceBreakpoint {
+                    line,
+                    condition,
+                    hit_condition,
+                });
+                entries.sort_by_key(|entry| entry.line);
+            })
             .await?;
         let summary = sess.summary().await;
         Ok((summary, resolved_file, records))
@@ -74,36 +59,42 @@ impl DapSessionManager {
         let resolved_file = self.workspace.resolve_contained_path(raw_file)?;
         let sess = self.resolve_session(caller, dap_session_id).await?;
 
-        let desired_specs: Vec<DapSourceBreakpoint> = {
-            let mut map = sess.source_breakpoints.lock().await;
-            let entries = map.entry(resolved_file.clone()).or_default();
-            entries.retain(|entry| entry.line != line);
-            entries
-                .iter()
-                .map(|entry| DapSourceBreakpoint {
-                    line: entry.line,
-                    condition: entry.condition.clone(),
-                    hit_condition: entry.hit_condition.clone(),
-                })
-                .collect()
-        };
-
         let records = self
-            .sync_source_breakpoints(&sess, &resolved_file, &desired_specs)
+            .change_source_breakpoints(&sess, &resolved_file, |entries| {
+                entries.retain(|entry| entry.line != line);
+            })
             .await?;
-        if records.is_empty() {
-            sess.source_breakpoints.lock().await.remove(&resolved_file);
-        }
         let summary = sess.summary().await;
         Ok((summary, resolved_file, records))
     }
 
-    async fn sync_source_breakpoints(
+    /// Send the changed breakpoints of `file`. They are recorded only if the adapter takes them,
+    /// because a request always names all of them, and a wrong one would make every later request
+    /// fail.
+    async fn change_source_breakpoints(
         &self,
         sess: &ManagedDapSession,
         file: &Path,
-        specs: &[DapSourceBreakpoint],
+        change: impl FnOnce(&mut Vec<DapSourceBreakpoint>),
     ) -> Result<Vec<DapBreakpointRecord>, DapError> {
+        let _one_change = sess.breakpoint_change.lock().await;
+        let mut specs: Vec<DapSourceBreakpoint> = sess
+            .source_breakpoints
+            .lock()
+            .await
+            .get(file)
+            .map_or_default(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| DapSourceBreakpoint {
+                        line: entry.line,
+                        condition: entry.condition.clone(),
+                        hit_condition: entry.hit_condition.clone(),
+                    })
+                    .collect()
+            });
+        change(&mut specs);
+
         let file_name = file
             .file_name()
             .map_or_default(|n| n.to_string_lossy().into_owned());
@@ -129,7 +120,7 @@ impl DapSessionManager {
             .unwrap_or_default();
 
         let mut records = Vec::with_capacity(specs.len());
-        for (idx, spec) in specs.iter().enumerate() {
+        for (idx, spec) in specs.into_iter().enumerate() {
             let resp_bp = raw_bps.get(idx);
             records.push(DapBreakpointRecord {
                 id: resp_bp.and_then(|bp| bp.get("id")).and_then(Value::as_u64),
@@ -142,8 +133,8 @@ impl DapSessionManager {
                     .and_then(Value::as_u64)
                     .and_then(|raw_line| u32::try_from(raw_line).ok())
                     .unwrap_or(spec.line),
-                condition: spec.condition.clone(),
-                hit_condition: spec.hit_condition.clone(),
+                condition: spec.condition,
+                hit_condition: spec.hit_condition,
                 message: resp_bp
                     .and_then(|bp| bp.get("message"))
                     .and_then(Value::as_str)
@@ -151,10 +142,12 @@ impl DapSessionManager {
             });
         }
 
-        sess.source_breakpoints
-            .lock()
-            .await
-            .insert(file.to_path_buf(), records.clone());
+        let mut by_file = sess.source_breakpoints.lock().await;
+        if records.is_empty() {
+            by_file.remove(file);
+        } else {
+            by_file.insert(file.to_path_buf(), records.clone());
+        }
         Ok(records)
     }
 
@@ -178,22 +171,20 @@ impl DapSessionManager {
             });
         }
 
-        let desired = {
-            let mut list = sess.instruction_breakpoints.lock().await;
-            list.retain(|entry| {
-                !(entry.instruction_reference == instruction_reference && entry.offset == offset)
-            });
-            list.push(DapInstructionBreakpointRecord {
-                id: None,
-                verified: false,
-                instruction_reference,
-                offset,
-                condition,
-                hit_condition,
-                message: None,
-            });
-            list.clone()
-        };
+        let _one_change = sess.breakpoint_change.lock().await;
+        let mut desired = sess.instruction_breakpoints.lock().await.clone();
+        desired.retain(|entry| {
+            !(entry.instruction_reference == instruction_reference && entry.offset == offset)
+        });
+        desired.push(DapInstructionBreakpointRecord {
+            id: None,
+            verified: false,
+            instruction_reference,
+            offset,
+            condition,
+            hit_condition,
+            message: None,
+        });
 
         let wire_bps: Vec<Value> = desired
             .iter()
