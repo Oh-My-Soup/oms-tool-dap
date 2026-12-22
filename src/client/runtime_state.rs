@@ -6,6 +6,10 @@ use serde_json::Value;
 
 use crate::types::{BoundedOutputRing, DapBufferedEvent, DapSessionStatus};
 
+/// Limit for the bodies of all buffered events together. The program chooses how much it prints, and
+/// one event can be as large as a frame.
+const MAX_EVENT_BYTES: usize = 1024 * 1024;
+
 /// Live adapter-event-driven mutable state tracked by [`DapClient`].
 #[derive(Debug)]
 pub struct LiveDapRuntimeState {
@@ -20,6 +24,7 @@ pub struct LiveDapRuntimeState {
     pub output_ring: BoundedOutputRing,
     pub events: VecDeque<DapBufferedEvent>,
     pub max_buffered_events: usize,
+    event_bytes: usize,
 }
 
 impl LiveDapRuntimeState {
@@ -36,6 +41,7 @@ impl LiveDapRuntimeState {
             output_ring: BoundedOutputRing::new(max_output_bytes),
             events: VecDeque::with_capacity(max_buffered_events.min(64)),
             max_buffered_events: max_buffered_events.max(16),
+            event_bytes: 0,
         }
     }
 
@@ -100,9 +106,65 @@ impl LiveDapRuntimeState {
             _ => {}
         }
 
-        if self.events.len() >= self.max_buffered_events {
-            self.events.pop_front();
+        self.record(DapBufferedEvent { seq, event, body });
+    }
+
+    /// Keep the newest events within [`MAX_EVENT_BYTES`]. An event that is larger than that loses
+    /// its body.
+    fn record(&mut self, mut event: DapBufferedEvent) {
+        let mut size = event.body.as_ref().map_or(0, json_size);
+        if size > MAX_EVENT_BYTES {
+            event.body = None;
+            size = 0;
         }
-        self.events.push_back(DapBufferedEvent { seq, event, body });
+        while self.events.len() >= self.max_buffered_events
+            || self.event_bytes.saturating_add(size) > MAX_EVENT_BYTES
+        {
+            let Some(oldest) = self.events.pop_front() else {
+                break;
+            };
+            let freed = oldest.body.as_ref().map_or(0, json_size);
+            self.event_bytes = self.event_bytes.saturating_sub(freed);
+        }
+        self.event_bytes = self.event_bytes.saturating_add(size);
+        self.events.push_back(event);
+    }
+}
+
+/// About how much memory `value` takes.
+fn json_size(value: &Value) -> usize {
+    let content = match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => items.iter().map(json_size).sum(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| name.len().saturating_add(json_size(value)))
+            .sum(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    };
+    content.saturating_add(size_of::<Value>())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn buffered_events_have_a_limit_in_bytes() {
+        let mut state = LiveDapRuntimeState::new(64, 256);
+        let body = json!({ "output": "x".repeat(MAX_EVENT_BYTES / 4) });
+        for seq in 1..=20 {
+            state.ingest_event(seq, "output".to_owned(), Some(body.clone()));
+        }
+        let kept: Vec<u64> = state.events.iter().map(|event| event.seq).collect();
+        assert_eq!(kept, [18, 19, 20]);
+
+        let huge = json!({ "output": "x".repeat(2 * MAX_EVENT_BYTES) });
+        state.ingest_event(21, "output".to_owned(), Some(huge));
+        let last = state.events.back().expect("the event itself is kept");
+        assert_eq!((last.seq, &last.body), (21, &None));
+        assert_eq!(state.events.len(), 4);
     }
 }
