@@ -86,6 +86,7 @@ impl ConnectionFault {
                 max_header_bytes: *max_header_bytes,
             },
             DapError::Framing(msg) => Self::Framing(msg.clone()),
+            DapError::TransportClosed(msg) => Self::Closed(msg.clone()),
             other => Self::Closed(other.to_string()),
         }
     }
@@ -103,24 +104,22 @@ pub(super) struct Outgoing {
 }
 
 /// Write requests and replies one after the other. This ends, and closes the pipe, if one of them
-/// cannot be written completely.
+/// cannot be written completely. `reply_timeout` is how long the adapter may take to read a reply.
 async fn write_messages(
     mut pipe: BoxAsyncWrite,
     mut requests: mpsc::Receiver<Outgoing>,
     mut replies: mpsc::Receiver<Vec<u8>>,
+    reply_timeout: Duration,
 ) -> Result<(), DapError> {
     loop {
         tokio::select! {
-            Some(frame) = replies.recv() => write_encoded_frame(&mut pipe, &frame).await?,
+            Some(frame) = replies.recv() => write_in_time(&mut pipe, &frame, reply_timeout).await?,
             Some(request) = requests.recv() => {
                 // Its call has reported the timeout, so the program must not go on much later.
                 if request.queued_at.elapsed() >= request.timeout {
                     continue;
                 }
-                let write = write_encoded_frame(&mut pipe, &request.frame);
-                tokio::time::timeout(request.timeout, write)
-                    .await
-                    .map_err(|_elapsed| pipe_closed())??;
+                write_in_time(&mut pipe, &request.frame, request.timeout).await?;
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "the call may have been cancelled, and then nobody waits for this"
@@ -130,6 +129,22 @@ async fn write_messages(
             else => return Ok(()),
         }
     }
+}
+
+/// The only way to write to the adapter, so that no write can wait without an end.
+async fn write_in_time(
+    pipe: &mut BoxAsyncWrite,
+    frame: &[u8],
+    timeout: Duration,
+) -> Result<(), DapError> {
+    tokio::time::timeout(timeout, write_encoded_frame(pipe, frame))
+        .await
+        .unwrap_or_else(|_elapsed| {
+            Err(DapError::TransportClosed(format!(
+                "the adapter did not read its input for {} ms",
+                timeout.as_millis()
+            )))
+        })
 }
 
 fn pipe_closed() -> DapError {
@@ -243,31 +258,39 @@ impl Connection {
         }
     }
 
-    /// Exchange messages with the adapter until it closes its output or breaks the protocol.
+    /// Exchange messages with the adapter until it closes its output, breaks the protocol, or does not
+    /// read its input in time.
     pub(super) async fn run<R>(
         self: Arc<Self>,
         reader: R,
         max_header_bytes: usize,
         writer: BoxAsyncWrite,
         requests: mpsc::Receiver<Outgoing>,
+        reply_timeout: Duration,
     ) where
         R: AsyncRead + Unpin,
     {
         let (replies, queued_replies) = mpsc::channel(MAX_QUEUED_REPLIES);
-        let receive = async {
-            let fault = self.read_messages(reader, max_header_bytes, replies).await;
-            self.end(fault).await;
-        };
         // The adapter may write a lot before it reads its input again. If the reader wrote the
         // replies itself, both sides could wait for each other.
         let write = async {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the calls see the closed pipe and report it"
-            )]
-            let _ = write_messages(writer, requests, queued_replies).await;
+            let written = write_messages(writer, requests, queued_replies, reply_timeout).await;
+            if let Err(DapError::Io(_)) = &written {
+                // The adapter has probably ended. Its last output can still be read, and the reader
+                // reports the end, unless only the input was closed.
+                tokio::time::sleep(reply_timeout).await;
+            }
+            written.map_or_else(
+                |error| ConnectionFault::from_error(&error),
+                |()| ConnectionFault::Closed("the client was dropped".to_owned()),
+            )
         };
-        tokio::join!(receive, write);
+        // The end of one side ends the other, which also closes the input of the adapter.
+        let fault = tokio::select! {
+            fault = self.read_messages(reader, max_header_bytes, replies) => fault,
+            fault = write => fault,
+        };
+        self.end(fault).await;
     }
 
     async fn read_messages<R>(

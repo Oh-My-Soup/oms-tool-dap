@@ -28,6 +28,11 @@ impl FakeAdapter {
         (adapter, client)
     }
 
+    /// Close the input. The output stays open as long as the returned value.
+    pub(crate) fn close_input(self) -> DuplexStream {
+        self.output
+    }
+
     /// Wait until a part of a request has arrived.
     pub(crate) async fn wait_for_input(&mut self) {
         let part = self.input.fill_buf().await.expect("the pipe is open");

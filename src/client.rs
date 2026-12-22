@@ -231,8 +231,13 @@ impl DapClient {
         let runtime = LiveDapRuntimeState::new(config.max_output_bytes, config.max_buffered_events);
         let (connection, requests) = Connection::new(config.max_frame_bytes, runtime);
         let connection = Arc::new(connection);
-        let running =
-            Arc::clone(&connection).run(reader, config.max_header_bytes, writer, requests);
+        let running = Arc::clone(&connection).run(
+            reader,
+            config.max_header_bytes,
+            writer,
+            requests,
+            config.request_timeout,
+        );
         let connection_task = tokio::spawn(running).abort_handle();
 
         Self {
@@ -546,11 +551,7 @@ mod tests {
 
     #[tokio::test]
     async fn nothing_is_sent_after_a_request_that_the_adapter_does_not_read() {
-        let mut config = DapClientConfig::for_workspace(Path::new("/"));
-        config.request_timeout = Duration::from_millis(50);
-        let (mut adapter, client) = FakeAdapter::connect(16, config);
-        let error = client.send_request("threads", None, None).await;
-        assert!(matches!(&error, Err(DapError::Timeout { .. })), "{error:?}");
+        let (mut adapter, client) = connect_impatiently();
         timeout(DEADLINE, async {
             while !matches!(
                 client.send_request("threads", None, None).await,
@@ -560,6 +561,51 @@ mod tests {
         .await
         .expect("the pipe must be closed");
         assert_eq!(adapter.next_request().await, None);
+    }
+
+    /// A small pipe, and an adapter that has little time to read it.
+    fn connect_impatiently() -> (FakeAdapter, DapClient) {
+        let mut config = DapClientConfig::for_workspace(Path::new("/"));
+        config.request_timeout = Duration::from_millis(50);
+        FakeAdapter::connect(16, config)
+    }
+
+    /// Without a call that notices it.
+    async fn assert_connection_ends(client: &DapClient) {
+        assert_eq!(
+            client.wait_for_stop_or_terminate(0, DEADLINE).await,
+            (DapSessionStatus::Terminated, false)
+        );
+        let error = client.send_request("threads", None, None).await;
+        assert!(
+            matches!(&error, Err(DapError::TransportClosed(_))),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_the_adapter_does_not_read_ends_the_connection() {
+        let (mut adapter, client) = connect_impatiently();
+        adapter
+            .send(&DapWireMessage::Request {
+                seq: 1,
+                command: "runInTerminal".to_owned(),
+                arguments: None,
+            })
+            .await;
+        assert_connection_ends(&client).await;
+        assert_eq!(adapter.next_request().await, None);
+    }
+
+    #[tokio::test]
+    async fn an_adapter_that_closes_only_its_input_ends_the_connection() {
+        let (adapter, client) = connect_impatiently();
+        let _output = adapter.close_input();
+        client
+            .send_request("threads", None, None)
+            .await
+            .expect_err("no input");
+        assert_connection_ends(&client).await;
     }
 
     #[tokio::test]
