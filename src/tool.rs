@@ -3,17 +3,24 @@
 //! `oms-kernel` capability admission, fail-closed workspace path containment, and structured
 //! output rendering (faithful to upstream `oh-my-soup/packages/coding-agent/src/tools/debug.ts`).
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    process::ExitStatus,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use oms_contracts::{
-    ApprovalSeverity, AuthorizationDomain, CapabilitySpec, ContentBlock, FsConstraints, MountMode,
-    ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
-    ToolOutput,
+    ApprovalSeverity, AuthorizationDomain, CapabilitySpec, ConflictFootprint, ContentBlock,
+    FsConstraints, HOST_FILESYSTEM_HANDLE, MountMode, NetworkProtocol, RedirectPolicy,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass,
+    ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
-use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{SdkError, Tool, ToolExecutionContext, sanitize_terminal_text};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -23,11 +30,14 @@ use crate::{
     error::DapError,
     framing::DEFAULT_MAX_FRAME_BYTES,
     policy::{
-        DAP_ADAPTER_PROGRAM_HANDLE, DEBUG_CONTROL_HANDLE, DapAdapterPrincipal, DebugAction,
-        DebugActionClassification, WORKSPACE_ROOT_HANDLE, authorize_debug_action_from_specs,
-        authorize_debug_action_with_kernel, classify_debug_action,
+        DAP_ADAPTER_PROGRAM_HANDLE, DEBUG_CONTROL_HANDLE, DapAdapterPrincipal, DapWorkspaceRoot,
+        DebugAction, DebugActionClassification, WORKSPACE_ROOT_HANDLE,
+        authorize_debug_action_from_specs, authorize_debug_action_with_kernel,
+        classify_debug_action,
     },
-    session::{DapAttachRequest, DapExecutionMode, DapLaunchRequest, DapSessionManager},
+    session::{
+        AdapterRuntime, DapAttachRequest, DapExecutionMode, DapLaunchRequest, DapSessionManager,
+    },
     types::{
         DEFAULT_MAX_OUTPUT_BYTES, DapContinueOutcome, DapEvaluateContext, DapSessionStatus,
         DapSessionSummary,
@@ -36,6 +46,41 @@ use crate::{
 
 /// Canonical tool identifier advertised by [`DapTool`].
 pub const DAP_TOOL_ID: &str = "debug";
+
+/// A debug adapter that `launch` and `attach` can choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugAdapter {
+    pub name: String,
+    /// Absolute path of the executable.
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// Languages (`python`, `go`) or file extensions of the programs it is for. Empty for all that
+    /// no other adapter names.
+    pub languages: Vec<String>,
+    pub execution_mode: DapExecutionMode,
+    /// Environment of the adapter. `None` for a minimal one without the user's `HOME` and `PATH`.
+    pub env: Option<Vec<(String, String)>>,
+}
+
+impl DebugAdapter {
+    fn handles(&self, program: &str) -> bool {
+        let Some(extension) = Path::new(program).extension().and_then(|ext| ext.to_str()) else {
+            return false;
+        };
+        let language = match extension {
+            "py" => "python",
+            "js" | "mjs" | "cjs" => "javascript",
+            "ts" | "mts" | "cts" => "typescript",
+            "rb" => "ruby",
+            "cs" => "csharp",
+            "sh" | "bash" => "shellscript",
+            other => other,
+        };
+        self.languages
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(language) || name.eq_ignore_ascii_case(extension))
+    }
+}
 
 /// Configuration for [`DapTool`].
 #[derive(Debug, Clone)]
@@ -46,6 +91,8 @@ pub struct DapToolConfig {
     pub adapter_program: Option<PathBuf>,
     /// Default arguments passed to the debug adapter executable.
     pub adapter_args: Vec<String>,
+    /// Adapters that a call can choose by name. `adapter_program` is used for all other names.
+    pub adapters: Vec<DebugAdapter>,
     /// Default logical adapter name reported in session summaries.
     pub default_adapter_name: String,
     /// Per-request DAP command timeout.
@@ -54,7 +101,7 @@ pub struct DapToolConfig {
     pub max_frame_bytes: usize,
     /// Bounded output ring buffer bytes per session.
     pub max_output_bytes: usize,
-    /// Subprocess execution mode (`CleanEnvProcess` or `OsConfined`).
+    /// Subprocess execution mode (`OsConfined` by default).
     pub execution_mode: DapExecutionMode,
     /// Whether `launch.program` may resolve to a package directory (e.g. Go `dlv`).
     pub accepts_directory_program: bool,
@@ -75,11 +122,12 @@ impl DapToolConfig {
             workspace_dir: workspace_dir.into(),
             adapter_program: None,
             adapter_args: Vec::new(),
+            adapters: Vec::new(),
             default_adapter_name: "dap-adapter".to_owned(),
             request_timeout: DEFAULT_DAP_REQUEST_TIMEOUT,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
-            execution_mode: DapExecutionMode::CleanEnvProcess,
+            execution_mode: DapExecutionMode::default(),
             accepts_directory_program: false,
             workspace_scope: ResourceScope::Single(1),
             authority_layers: None,
@@ -105,6 +153,12 @@ impl DapToolConfig {
         self
     }
 
+    /// Add an adapter that a call can choose.
+    pub fn with_adapter(mut self, adapter: DebugAdapter) -> Self {
+        self.adapters.push(adapter);
+        self
+    }
+
     /// Override per-request DAP command timeout.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
@@ -123,7 +177,8 @@ impl DapToolConfig {
         self
     }
 
-    /// Configure subprocess confinement mode (`CleanEnvProcess` or `OsConfined`).
+    /// Configure the confinement mode of `adapter_program` (`OsConfined` by default,
+    /// `CleanEnvProcess` to start the adapter unconfined).
     pub fn with_execution_mode(mut self, mode: DapExecutionMode) -> Self {
         self.execution_mode = mode;
         self
@@ -230,28 +285,127 @@ struct DapToolInput {
     timeout_ms: Option<u64>,
 }
 
+impl DapToolInput {
+    fn parse(arguments: &Value) -> Result<Self, SdkError> {
+        Self::deserialize(arguments).map_err(|error| {
+            SdkError::InvalidArgument(format!("invalid debug tool arguments: {error}"))
+        })
+    }
+
+    fn classify(&self) -> Result<DebugActionClassification, SdkError> {
+        let context = if self.action == DebugAction::Evaluate {
+            Some(
+                DapEvaluateContext::parse_opt(self.context.as_deref())
+                    .map_err(SdkError::InvalidArgument)?,
+            )
+        } else {
+            None
+        };
+        Ok(classify_debug_action(self.action, context))
+    }
+}
+
+/// The authority that debug adapters run under, by OMS session.
+#[derive(Default)]
+struct AdapterAuthority {
+    /// All adapters of a session share its principal, so one revocation reaches every one.
+    principals: BTreeMap<SessionId, Arc<DapAdapterPrincipal>>,
+    /// Sessions whose authority was revoked. They never get an adapter again.
+    revoked: BTreeSet<SessionId>,
+}
+
 /// Slot 3 DAP debug tool (`oms_sdk::Tool`).
 pub struct DapTool {
     config: DapToolConfig,
+    /// `None` if the configured directory is not a valid root.
+    root: Option<DapWorkspaceRoot>,
     manager: Mutex<Option<Arc<DapSessionManager>>>,
+    authority: Mutex<AdapterAuthority>,
 }
 
 impl DapTool {
     /// Construct a new [`DapTool`] (lazily initializing [`DapSessionManager`] on first `execute`
     /// so zero-FS confined handshakes require zero startup disk access).
     pub fn new(config: DapToolConfig) -> Self {
+        Self::with_manager(config, None)
+    }
+
+    fn with_manager(config: DapToolConfig, manager: Option<Arc<DapSessionManager>>) -> Self {
         Self {
+            root: DapWorkspaceRoot::new(&config.workspace_dir).ok(),
             config,
-            manager: Mutex::new(None),
+            manager: Mutex::new(manager),
+            authority: Mutex::default(),
         }
     }
 
     /// Construct a [`DapTool`] sharing a pre-existing [`DapSessionManager`].
     pub fn with_session_manager(config: DapToolConfig, manager: Arc<DapSessionManager>) -> Self {
-        Self {
-            config,
-            manager: Mutex::new(Some(manager)),
+        Self::with_manager(config, Some(manager))
+    }
+
+    /// The adapter that a `launch` or `attach` names, or else the one for the language of its
+    /// program, or else one for all languages.
+    fn select_adapter(&self, input: &DapToolInput) -> Result<DebugAdapter, DapError> {
+        let adapters = &self.config.adapters;
+        let chosen = match input.adapter.as_deref() {
+            Some(name) => adapters
+                .iter()
+                .find(|adapter| adapter.name.eq_ignore_ascii_case(name)),
+            None => input
+                .program
+                .as_deref()
+                .and_then(|program| adapters.iter().find(|adapter| adapter.handles(program)))
+                .or_else(|| adapters.iter().find(|adapter| adapter.languages.is_empty())),
+        };
+        if let Some(adapter) = chosen {
+            return Ok(adapter.clone());
         }
+        if let Some(program) = &self.config.adapter_program {
+            return Ok(DebugAdapter {
+                name: input
+                    .adapter
+                    .clone()
+                    .unwrap_or_else(|| self.config.default_adapter_name.clone()),
+                program: program.clone(),
+                args: self.config.adapter_args.clone(),
+                languages: Vec::new(),
+                execution_mode: self.config.execution_mode,
+                env: None,
+            });
+        }
+        match (adapters.as_slice(), &input.adapter) {
+            ([], _) => Err(DapError::InvalidArgument(
+                "no DAP adapter binary configured (`--adapter-bin`)".to_owned(),
+            )),
+            ([only], None) => Ok(only.clone()),
+            (_, Some(name)) => Err(DapError::InvalidArgument(format!(
+                "there is no debug adapter `{name}`, only {}",
+                self.adapter_names()
+            ))),
+            (_, None) => Err(DapError::InvalidArgument(format!(
+                "several debug adapters are configured: pass `adapter` ({})",
+                self.adapter_names()
+            ))),
+        }
+    }
+
+    fn adapter_names(&self) -> String {
+        self.config
+            .adapters
+            .iter()
+            .map(|adapter| adapter.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn relative_path(&self, raw: &str) -> Result<RelativeResourcePath, DapError> {
+        self.root
+            .as_ref()
+            .ok_or_else(|| {
+                DapError::InvalidArgument("the workspace directory is not valid".to_owned())
+            })?
+            .relative_without_io(raw)
     }
 
     pub fn config(&self) -> &DapToolConfig {
@@ -262,6 +416,26 @@ impl DapTool {
     pub async fn shutdown_all(&self) {
         if let Some(mgr) = self.manager.lock().await.clone() {
             mgr.shutdown_all().await;
+        }
+    }
+
+    /// Revoke the authority of `session_id`: kill every debug adapter this tool started for it,
+    /// confined or not, and refuse every later call of the session.
+    ///
+    /// Returns the exit status of each adapter that was killed.
+    ///
+    /// # Errors
+    ///
+    /// If a kill failed. The session stays revoked, and calling this again retries the kill.
+    pub async fn revoke_session(&self, session_id: SessionId) -> Result<Vec<ExitStatus>, DapError> {
+        let principal = {
+            let mut authority = self.authority.lock().await;
+            authority.revoked.insert(session_id);
+            authority.principals.get(&session_id).cloned()
+        };
+        match principal {
+            Some(principal) => principal.revoke_parent().await,
+            None => Ok(Vec::new()),
         }
     }
 
@@ -285,11 +459,21 @@ impl DapTool {
         Ok(mgr)
     }
 
-    fn authorize_action(
+    /// Check that `invocation` may perform the action. Returns the principal of its session if the
+    /// action starts an adapter.
+    async fn authorize_action(
         &self,
         invocation: &ToolInvocation,
         classification: &DebugActionClassification,
     ) -> Result<Option<Arc<DapAdapterPrincipal>>, DapError> {
+        let mut authority = self.authority.lock().await;
+        if authority.revoked.contains(&invocation.session_id) {
+            return Err(DapError::Revoked {
+                adapter_id: self.config.default_adapter_name.clone(),
+                session_id: invocation.session_id,
+            });
+        }
+
         if let Some(ref layers) = self.config.authority_layers {
             authorize_debug_action_with_kernel(
                 classification,
@@ -306,55 +490,41 @@ impl DapTool {
             )?;
         }
 
-        if matches!(
+        if !matches!(
             classification.action,
             DebugAction::Launch | DebugAction::Attach
         ) {
-            if let Some(parent_caps) = self.config.parent_capabilities {
-                let auth_domain = AuthorizationDomain::new(format!(
-                    "oms-tool-dap-s{}",
-                    invocation.session_id.as_u64()
-                ))
-                .map_err(|error| DapError::InvalidArgument(error.to_string()))?;
-                let requested =
-                    classification.required_kernel_capability_set(self.config.workspace_scope);
-                let principal = DapAdapterPrincipal::attenuate(
-                    &self.config.default_adapter_name,
-                    invocation.session_id,
-                    auth_domain,
-                    parent_caps,
-                    requested,
-                )?;
-                return Ok(Some(Arc::new(principal)));
-            } else if self.config.execution_mode == DapExecutionMode::OsConfined {
-                let mut parent_flags = CapFlags::empty();
-                parent_flags.fs_read = true;
-                parent_flags.process_spawn = true;
-                parent_flags.delegate = true;
-                let parent_caps = CapabilitySet {
-                    flags: parent_flags,
-                    resource_scope: self.config.workspace_scope,
-                    secret_scope: ResourceScope::Empty,
-                };
-                let auth_domain = AuthorizationDomain::new(format!(
-                    "oms-tool-dap-s{}",
-                    invocation.session_id.as_u64()
-                ))
-                .map_err(|error| DapError::InvalidArgument(error.to_string()))?;
-                let requested =
-                    classification.required_kernel_capability_set(self.config.workspace_scope);
-                let principal = DapAdapterPrincipal::attenuate(
-                    &self.config.default_adapter_name,
-                    invocation.session_id,
-                    auth_domain,
-                    parent_caps,
-                    requested,
-                )?;
-                return Ok(Some(Arc::new(principal)));
-            }
+            return Ok(None);
+        }
+        if let Some(principal) = authority.principals.get(&invocation.session_id) {
+            return Ok(Some(Arc::clone(principal)));
         }
 
-        Ok(None)
+        let parent_caps = self.config.parent_capabilities.unwrap_or_else(|| {
+            let mut parent_flags = CapFlags::empty();
+            parent_flags.fs_read = true;
+            parent_flags.process_spawn = true;
+            parent_flags.delegate = true;
+            CapabilitySet {
+                flags: parent_flags,
+                resource_scope: self.config.workspace_scope,
+                secret_scope: ResourceScope::Empty,
+            }
+        });
+        let auth_domain =
+            AuthorizationDomain::new(format!("oms-tool-dap-s{}", invocation.session_id.as_u64()))
+                .map_err(|error| DapError::InvalidArgument(error.to_string()))?;
+        let principal = Arc::new(DapAdapterPrincipal::attenuate(
+            &self.config.default_adapter_name,
+            invocation.session_id,
+            auth_domain,
+            parent_caps,
+            classification.required_kernel_capability_set(self.config.workspace_scope),
+        )?);
+        authority
+            .principals
+            .insert(invocation.session_id, Arc::clone(&principal));
+        Ok(Some(principal))
     }
 }
 
@@ -400,24 +570,49 @@ fn format_continue_outcome(outcome: &DapContinueOutcome, verb: &str) -> String {
     lines.join("\n")
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "the resource handle ids are non-empty compile-time constants"
+)]
+fn static_handle(id: &str) -> ResourceHandleId {
+    ResourceHandleId::new(id).expect("static handle valid")
+}
+
 #[async_trait]
 impl Tool for DapTool {
-    #[expect(
-        clippy::expect_used,
-        reason = "the resource handle ids are non-empty compile-time constants"
-    )]
     fn descriptor(&self) -> ToolDescriptor {
-        let adapter_handle =
-            ResourceHandleId::new(DAP_ADAPTER_PROGRAM_HANDLE).expect("static handle valid");
-        let debug_ctrl_handle =
-            ResourceHandleId::new(DEBUG_CONTROL_HANDLE).expect("static handle valid");
-        let root_handle =
-            ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).expect("static handle valid");
+        let adapter_handle = static_handle(DAP_ADAPTER_PROGRAM_HANDLE);
+        let debug_ctrl_handle = static_handle(DEBUG_CONTROL_HANDLE);
+        let root_handle = static_handle(WORKSPACE_ROOT_HANDLE);
+
+        let mut description = "Debug workspace programs over the Debug Adapter Protocol (DAP). Read-only inspection actions (`sessions`, `threads`, `stack_trace`, `scopes`, `variables`, `disassemble`, `read_memory`, `loaded_sources`, `modules`, `output`, `evaluate(watch)`) run under `SchedulingClass::Read` / `ApprovalSeverity::Low`, while execution and mutating actions (`launch`, `attach` [Critical], `set_breakpoint`, `remove_breakpoint`, `set_instruction_breakpoint`, `continue`, `step_*`, `pause`, `evaluate(repl)`, `disconnect`, `terminate`) require `DebugControl` / `ProcessSpawn` authority.".to_owned();
+        if !self.config.adapters.is_empty() {
+            description.push_str(" Configured adapters: ");
+            description.push_str(&self.adapter_names());
+            description.push('.');
+        }
+        let unconfined: Vec<&str> = self
+            .config
+            .adapters
+            .iter()
+            .filter(|adapter| adapter.execution_mode == DapExecutionMode::CleanEnvProcess)
+            .map(|adapter| adapter.name.as_str())
+            .collect();
+        if self.config.execution_mode == DapExecutionMode::CleanEnvProcess || !unconfined.is_empty()
+        {
+            description.push_str(
+                " The adapter and the debugged program are not sandboxed: they have the full access of the user.",
+            );
+            if !unconfined.is_empty() {
+                description.push_str(" This applies to: ");
+                description.push_str(&unconfined.join(", "));
+                description.push('.');
+            }
+        }
 
         ToolDescriptor {
             tool_id: DAP_TOOL_ID.to_owned(),
-            description: "Debug workspace programs over the Debug Adapter Protocol (DAP). Read-only inspection actions (`sessions`, `threads`, `stack_trace`, `scopes`, `variables`, `disassemble`, `read_memory`, `loaded_sources`, `modules`, `output`, `evaluate(watch)`) run under `SchedulingClass::Read` / `ApprovalSeverity::Low`, while execution and mutating actions (`launch`, `attach` [Critical], `set_breakpoint`, `remove_breakpoint`, `set_instruction_breakpoint`, `continue`, `step_*`, `pause`, `evaluate(repl)`, `disconnect`, `terminate`) require `DebugControl` / `ProcessSpawn` authority."
-                .to_owned(),
+            description,
             input_schema_json: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -454,7 +649,10 @@ impl Tool for DapTool {
                         "description": "DAP debug action to execute."
                     },
                     "session_id": { "type": "string" },
-                    "adapter": { "type": "string" },
+                    "adapter": {
+                        "type": "string",
+                        "description": "Name of the debug adapter for `launch` or `attach`. By default chosen from the file extension of `program`."
+                    },
                     "program": { "type": "string" },
                     "args": { "type": "array", "items": { "type": "string" } },
                     "cwd": { "type": "string" },
@@ -516,6 +714,80 @@ impl Tool for DapTool {
         }
     }
 
+    /// What the action needs, with the paths and the address that the call names. Starting an
+    /// unconfined adapter also needs the network and all files.
+    fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let input = DapToolInput::parse(arguments)?;
+        let mut capabilities = input.classify()?.required_capabilities;
+        let paths = [&input.program, &input.cwd, &input.file]
+            .into_iter()
+            .flatten()
+            .map(|raw| self.relative_path(raw))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !paths.is_empty() {
+            capabilities.retain(|spec| !matches!(spec, CapabilitySpec::FsRead { .. }));
+        }
+        for path in paths {
+            capabilities.push(CapabilitySpec::FsRead {
+                root_handle: static_handle(WORKSPACE_ROOT_HANDLE),
+                subpath: Some(path),
+                constraints: FsConstraints {
+                    max_read_bytes: None,
+                    allow_list_dir: true,
+                    allow_subdirectories: true,
+                    allowed_extensions: Vec::new(),
+                },
+            });
+        }
+        if !matches!(input.action, DebugAction::Launch | DebugAction::Attach) {
+            return Ok(capabilities);
+        }
+
+        if self.select_adapter(&input)?.execution_mode == DapExecutionMode::CleanEnvProcess {
+            for capability in &mut capabilities {
+                if let CapabilitySpec::ProcessSpawn { allow_network, .. } = capability {
+                    *allow_network = true;
+                }
+            }
+            capabilities.push(CapabilitySpec::FsWrite {
+                root_handle: static_handle(HOST_FILESYSTEM_HANDLE),
+                subpath: None,
+                max_write_bytes: None,
+            });
+        }
+        if let (DebugAction::Attach, Some(port)) = (input.action, input.port) {
+            let host = input.host.as_deref().unwrap_or("127.0.0.1");
+            capabilities.push(CapabilitySpec::NetworkConnect {
+                origin: if host.contains(':') && !host.starts_with('[') {
+                    format!("tcp://[{host}]:{port}")
+                } else {
+                    format!("tcp://{host}:{port}")
+                },
+                protocol: NetworkProtocol::Tcp,
+                redirect_policy: RedirectPolicy::DenyAll,
+            });
+        }
+        Ok(capabilities)
+    }
+
+    /// Calls on one debug session run one after the other. A call that names no session can use any,
+    /// so it waits for all others.
+    fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
+        let input = DapToolInput::parse(arguments).ok()?;
+        let sessions = vec![static_handle("debug-sessions")];
+        Some(match input.session_id {
+            Some(session_id) => ConflictFootprint {
+                read_resources: sessions,
+                exclusive_lock_keys: vec![format!("debug-session:{}", session_id.trim())],
+                ..ConflictFootprint::default()
+            },
+            None => ConflictFootprint {
+                write_resources: sessions,
+                ..ConflictFootprint::default()
+            },
+        })
+    }
+
     async fn execute(
         &self,
         invocation: ToolInvocation,
@@ -527,23 +799,11 @@ impl Tool for DapTool {
             ));
         }
 
-        let input: DapToolInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|error| {
-                SdkError::InvalidArgument(format!("invalid debug tool arguments: {error}"))
-            })?;
-
-        let eval_ctx = if input.action == DebugAction::Evaluate {
-            Some(
-                DapEvaluateContext::parse_opt(input.context.as_deref())
-                    .map_err(SdkError::InvalidArgument)?,
-            )
-        } else {
-            None
-        };
+        let input = DapToolInput::parse(&invocation.arguments_json)?;
 
         // 1. Classify action (`Read`/`Low` vs `Exec`/`High` or `Critical`) & enforce kernel capabilities!
-        let classification = classify_debug_action(input.action, eval_ctx);
-        let principal_opt = self.authorize_action(&invocation, &classification)?;
+        let classification = input.classify()?;
+        let principal_opt = self.authorize_action(&invocation, &classification).await?;
 
         let mgr = self.get_or_init_manager().await?;
         let caller = invocation.session_id;
@@ -570,73 +830,65 @@ impl Tool for DapTool {
                 let program = input.program.as_deref().ok_or_else(|| {
                     DapError::InvalidArgument("`program` is required for `launch`".to_owned())
                 })?;
-                let adapter_bin = self.config.adapter_program.clone().ok_or_else(|| {
-                    DapError::InvalidArgument(
-                        "no DAP adapter binary configured (`--adapter-bin`)".to_owned(),
-                    )
-                })?;
-                let adapter_name = input
-                    .adapter
-                    .clone()
-                    .unwrap_or_else(|| self.config.default_adapter_name.clone());
+                let adapter = self.select_adapter(&input)?;
 
                 let snapshot = mgr
                     .launch(
                         caller,
                         DapLaunchRequest {
                             dap_session_id: input.session_id.clone(),
-                            adapter_name,
-                            adapter_program: adapter_bin,
-                            adapter_args: self.config.adapter_args.clone(),
+                            adapter_name: adapter.name,
+                            adapter_program: adapter.program,
+                            adapter_args: adapter.args,
                             program: program.to_owned(),
                             program_args: input.args.unwrap_or_default(),
                             cwd: input.cwd,
                             stop_on_entry: input.stop_on_entry.unwrap_or(false),
                             accepts_directory_program: self.config.accepts_directory_program,
                             principal: principal_opt,
+                            runtime: Some(AdapterRuntime {
+                                execution_mode: adapter.execution_mode,
+                                env: adapter.env,
+                            }),
                         },
                     )
                     .await?;
 
                 let text = format_summary_lines(&snapshot).join("\n");
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({ "snapshot": snapshot }),
                 ))
             }
 
             DebugAction::Attach => {
-                let adapter_bin = self.config.adapter_program.clone().ok_or_else(|| {
-                    DapError::InvalidArgument(
-                        "no DAP adapter binary configured (`--adapter-bin`)".to_owned(),
-                    )
-                })?;
-                let adapter_name = input
-                    .adapter
-                    .clone()
-                    .unwrap_or_else(|| self.config.default_adapter_name.clone());
+                let adapter = self.select_adapter(&input)?;
 
                 let snapshot = mgr
                     .attach(
                         caller,
                         DapAttachRequest {
                             dap_session_id: input.session_id.clone(),
-                            adapter_name,
-                            adapter_program: adapter_bin,
-                            adapter_args: self.config.adapter_args.clone(),
+                            adapter_name: adapter.name,
+                            adapter_program: adapter.program,
+                            adapter_args: adapter.args,
                             pid: input.pid,
                             host: input.host,
                             port: input.port,
                             cwd: input.cwd,
                             principal: principal_opt,
+                            runtime: Some(AdapterRuntime {
+                                execution_mode: adapter.execution_mode,
+                                env: adapter.env,
+                            }),
                         },
                     )
                     .await?;
 
                 let text = format_summary_lines(&snapshot).join("\n");
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({ "snapshot": snapshot }),
                 ))
@@ -674,7 +926,7 @@ impl Tool for DapTool {
                         }))
                         .collect();
                 Ok(build_dap_output(
-                    lines.join("\n"),
+                    &lines.join("\n"),
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -702,7 +954,7 @@ impl Tool for DapTool {
                     breakpoints.len()
                 );
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -729,7 +981,7 @@ impl Tool for DapTool {
                     .await?;
                 let text = format!("Set {} instruction breakpoint(s).", breakpoints.len());
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -744,7 +996,7 @@ impl Tool for DapTool {
                     .await?;
                 let text = format_continue_outcome(&outcome, "Continue");
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({
                         "snapshot": outcome.snapshot,
@@ -760,7 +1012,7 @@ impl Tool for DapTool {
                     .await?;
                 let text = format_continue_outcome(&outcome, "Step over");
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({
                         "snapshot": outcome.snapshot,
@@ -776,7 +1028,7 @@ impl Tool for DapTool {
                     .await?;
                 let text = format_continue_outcome(&outcome, "Step in");
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({
                         "snapshot": outcome.snapshot,
@@ -792,7 +1044,7 @@ impl Tool for DapTool {
                     .await?;
                 let text = format_continue_outcome(&outcome, "Step out");
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({
                         "snapshot": outcome.snapshot,
@@ -809,7 +1061,7 @@ impl Tool for DapTool {
                 let mut lines = format_summary_lines(&snapshot);
                 lines.push("Program paused.".to_owned());
                 Ok(build_dap_output(
-                    lines.join("\n"),
+                    &lines.join("\n"),
                     &classification,
                     json!({ "snapshot": snapshot }),
                 ))
@@ -826,7 +1078,7 @@ impl Tool for DapTool {
                     }
                 }
                 Ok(build_dap_output(
-                    lines.join("\n"),
+                    &lines.join("\n"),
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -856,7 +1108,7 @@ impl Tool for DapTool {
                     }
                 }
                 Ok(build_dap_output(
-                    lines.join("\n"),
+                    &lines.join("\n"),
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -876,7 +1128,7 @@ impl Tool for DapTool {
                     ));
                 }
                 Ok(build_dap_output(
-                    lines.join("\n"),
+                    &lines.join("\n"),
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -905,7 +1157,7 @@ impl Tool for DapTool {
                     ));
                 }
                 Ok(build_dap_output(
-                    lines.join("\n"),
+                    &lines.join("\n"),
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -918,7 +1170,9 @@ impl Tool for DapTool {
                 let expr = input.expression.as_deref().ok_or_else(|| {
                     DapError::InvalidArgument("`evaluate` requires `expression`".to_owned())
                 })?;
-                let ctx_mode = eval_ctx.unwrap_or(DapEvaluateContext::Repl);
+                let ctx_mode = classification
+                    .evaluate_context
+                    .unwrap_or(DapEvaluateContext::Repl);
                 let (snapshot, evaluation) = mgr
                     .evaluate(caller, dap_sid, expr, ctx_mode, input.frame_id)
                     .await?;
@@ -927,7 +1181,7 @@ impl Tool for DapTool {
                     lines.push(format!("Type: {ty}"));
                 }
                 Ok(build_dap_output(
-                    lines.join("\n"),
+                    &lines.join("\n"),
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -960,7 +1214,7 @@ impl Tool for DapTool {
                     lines.push(format!("{}  {}", ins.address, ins.instruction));
                 }
                 Ok(build_dap_output(
-                    lines.join("\n"),
+                    &lines.join("\n"),
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -991,7 +1245,7 @@ impl Tool for DapTool {
                     mem.address, decoded_len
                 );
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -1016,7 +1270,7 @@ impl Tool for DapTool {
                     ));
                 }
                 Ok(build_dap_output(
-                    lines.join("\n"),
+                    &lines.join("\n"),
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -1034,7 +1288,7 @@ impl Tool for DapTool {
                     lines.push(format!("- {}: {}", module.id, module.name));
                 }
                 Ok(build_dap_output(
-                    lines.join("\n"),
+                    &lines.join("\n"),
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -1051,7 +1305,7 @@ impl Tool for DapTool {
                     output.clone()
                 };
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({
                         "snapshot": snapshot,
@@ -1080,7 +1334,7 @@ impl Tool for DapTool {
                         .join("\n")
                 };
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({ "sessions": sessions }),
                 ))
@@ -1090,7 +1344,7 @@ impl Tool for DapTool {
                 let snapshot = mgr.disconnect(caller, dap_sid, true).await?;
                 let text = format!("Disconnected debug session `{}`.", snapshot.session_id);
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({ "snapshot": snapshot }),
                 ))
@@ -1105,7 +1359,7 @@ impl Tool for DapTool {
                     None => "No debug session to terminate.".to_owned(),
                 };
                 Ok(build_dap_output(
-                    text,
+                    &text,
                     &classification,
                     json!({ "snapshot": snapshot }),
                 ))
@@ -1123,11 +1377,25 @@ impl Tool for DapTool {
     }
 }
 
+/// Remove terminal control sequences from every string in `value`.
+fn sanitize_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = sanitize_terminal_text(text),
+        Value::Array(items) => items.iter_mut().for_each(sanitize_strings),
+        Value::Object(fields) => fields.values_mut().for_each(sanitize_strings),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Build the result of an action. The adapter and the debugged program choose most of its text, so
+/// terminal control sequences are removed from all of it.
 fn build_dap_output(
-    text: String,
+    text: &str,
     classification: &DebugActionClassification,
     mut payload: Value,
 ) -> ToolOutput {
+    let text = sanitize_terminal_text(text);
+    sanitize_strings(&mut payload);
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("action".to_owned(), json!(classification.action.as_str()));
         obj.insert("read_only".to_owned(), json!(classification.is_read_only));

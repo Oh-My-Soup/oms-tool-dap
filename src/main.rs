@@ -22,7 +22,7 @@ struct CliOptions {
     timeout_ms: Option<u64>,
     max_frame_bytes: Option<usize>,
     max_output_bytes: Option<usize>,
-    confined: bool,
+    execution_mode: DapExecutionMode,
 }
 
 fn parse_cli_args<I>(args: I) -> Result<CliOptions, String>
@@ -39,6 +39,7 @@ where
     let mut max_frame_bytes: Option<usize> = None;
     let mut max_output_bytes: Option<usize> = None;
     let mut confined = false;
+    let mut unconfined = false;
 
     while let Some(arg) = iter.next() {
         if arg == "--handshake" {
@@ -117,10 +118,17 @@ where
                     .map_err(|error| format!("invalid --max-output-bytes `{val}`: {error}"))?,
             );
         } else if arg == "--confined" {
+            // The default. Still accepted, so that existing command lines keep working.
             confined = true;
+        } else if arg == "--unconfined" {
+            unconfined = true;
         } else {
             return Err(format!("unknown argument `{arg}`"));
         }
+    }
+
+    if confined && unconfined {
+        return Err("--confined and --unconfined cannot be used together".to_owned());
     }
 
     let workspace_dir = workspace_dir
@@ -135,7 +143,11 @@ where
         timeout_ms,
         max_frame_bytes,
         max_output_bytes,
-        confined,
+        execution_mode: if unconfined {
+            DapExecutionMode::CleanEnvProcess
+        } else {
+            DapExecutionMode::OsConfined
+        },
     })
 }
 
@@ -148,7 +160,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut config = DapToolConfig::new(opts.workspace_dir);
+    let mut config =
+        DapToolConfig::new(opts.workspace_dir).with_execution_mode(opts.execution_mode);
     if let Some(bin) = opts.adapter_bin {
         config = config.with_adapter_command(opts.adapter_name, bin, opts.adapter_args);
     }
@@ -160,9 +173,6 @@ fn main() -> ExitCode {
     }
     if let Some(max_out) = opts.max_output_bytes {
         config = config.with_max_output_bytes(max_out);
-    }
-    if opts.confined {
-        config = config.with_execution_mode(DapExecutionMode::OsConfined);
     }
 
     run_stdio_server(

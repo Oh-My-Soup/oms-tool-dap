@@ -15,8 +15,8 @@ use std::{
 };
 
 use oms_confinement::{
-    ConfinedChild, ConfinementPolicy, ProcessGroupChild, StdioConfig, StdioMode, spawn_clean_env,
-    spawn_confined,
+    ChildSlot, ConfinementPolicy, GroupSlot, StdioConfig, StdioMode, spawn_clean_env,
+    spawn_confined_with_stdio,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -228,12 +228,18 @@ impl LatchedDapFault {
     }
 }
 
+/// Nobody reads the error stream of the adapter. A pipe would fill up and block it.
+const ADAPTER_STDIO: StdioConfig = StdioConfig::Custom {
+    stdin: StdioMode::Piped,
+    stdout: StdioMode::Piped,
+    stderr: StdioMode::Null,
+};
+
+/// The adapter process. The principal shares the slot to kill it on revocation. Dropping a child
+/// kills its process group.
 enum SupervisedAdapterProcess {
-    Confined(Arc<Mutex<Option<ConfinedChild>>>),
-    /// Dropping the child kills its process group.
-    CleanEnv {
-        child: Box<Mutex<Option<ProcessGroupChild>>>,
-    },
+    Confined(ChildSlot),
+    CleanEnv(GroupSlot),
     #[cfg(test)]
     FailingKill,
 }
@@ -281,7 +287,7 @@ impl DapClient {
         }
         principal.validate_confinement_policy(&policy)?;
 
-        let mut child = spawn_confined(&policy, args)?;
+        let mut child = spawn_confined_with_stdio(&policy, args, ADAPTER_STDIO)?;
         let pid = child.id();
         let stdin = child.take_stdin().ok_or_else(|| {
             DapError::TransportClosed("confined DAP adapter missing piped stdin".to_owned())
@@ -304,13 +310,10 @@ impl DapClient {
         ))
     }
 
-    /// Spawn a DAP adapter subprocess in a dedicated process group (`setpgid(0, 0)`), which is
-    /// killed on drop, with a sanitized environment (`env_clear` + explicit allowlist).
-    #[expect(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "public async signature; callers await it inside the runtime it spawns on"
-    )]
+    /// Spawn an unconfined DAP adapter subprocess in a dedicated process group (`setpgid(0, 0)`),
+    /// which is killed on drop, with a sanitized environment (`env_clear` + explicit allowlist).
+    ///
+    /// Revoking `principal` kills the process group. Without a principal only this client can.
     pub async fn spawn_clean_env<I, S>(
         adapter_name: impl Into<String>,
         cwd: &Path,
@@ -332,11 +335,7 @@ impl DapClient {
             args,
             cwd.is_dir().then_some(cwd),
             &config.allowed_env,
-            StdioConfig::Custom {
-                stdin: StdioMode::Piped,
-                stdout: StdioMode::Piped,
-                stderr: StdioMode::Null,
-            },
+            ADAPTER_STDIO,
         )
         .map_err(|error| {
             DapError::Io(format!(
@@ -353,6 +352,13 @@ impl DapClient {
             DapError::TransportClosed("spawned DAP adapter missing piped stdout".to_owned())
         })?;
 
+        let group_slot = Arc::new(Mutex::new(Some(child)));
+        if let Some(authority) = &principal {
+            authority
+                .attach_unconfined_child(Arc::clone(&group_slot))
+                .await?;
+        }
+
         Ok(Self::from_parts(
             adapter_name.into(),
             principal,
@@ -360,9 +366,7 @@ impl DapClient {
             Box::new(stdin),
             stdout,
             pid,
-            SupervisedAdapterProcess::CleanEnv {
-                child: Box::new(Mutex::new(Some(child))),
-            },
+            SupervisedAdapterProcess::CleanEnv(group_slot),
         ))
     }
 
@@ -546,19 +550,24 @@ impl DapClient {
             }
             Ok(Err(err)) => {
                 self.shared.pending.lock().await.remove(&seq);
-                return Err(err);
+                // Part of the request may have arrived.
+                return Err(match err {
+                    DapError::Io(reason) => DapError::ConnectionLost(reason),
+                    other => other,
+                });
             }
             Ok(Ok(())) => {}
         }
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => {
-                self.check_latched_fault().await?;
-                Err(DapError::TransportClosed(format!(
-                    "DAP adapter closed while awaiting `{command}` response"
-                )))
+            // Only the adapter itself can say that the command failed.
+            Ok(Ok(Err(error))) if !matches!(error, DapError::AdapterCommandFailed { .. }) => {
+                Err(DapError::ConnectionLost(error.to_string()))
             }
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(DapError::ConnectionLost(format!(
+                "DAP adapter closed while awaiting `{command}` response"
+            ))),
             Err(_) => {
                 self.shared.pending.lock().await.remove(&seq);
                 Err(DapError::Timeout {
@@ -675,8 +684,8 @@ impl DapClient {
                     })?;
                 }
             }
-            SupervisedAdapterProcess::CleanEnv { child } => {
-                if let Some(mut adapter) = child.lock().await.take() {
+            SupervisedAdapterProcess::CleanEnv(slot) => {
+                if let Some(mut adapter) = slot.lock().await.take() {
                     let _ = adapter.kill_group().await;
                 }
             }
@@ -694,17 +703,21 @@ impl DapClient {
 }
 
 impl Drop for DapClient {
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "drop cannot report a failed best-effort kill"
-    )]
     fn drop(&mut self) {
-        if let SupervisedAdapterProcess::Confined(slot) = &self.process {
-            if let Ok(mut guard) = slot.try_lock() {
-                if let Some(child) = guard.as_mut() {
-                    let _ = child.start_kill_tree();
+        // The principal can outlive this client, so the child must leave the shared slot.
+        match &self.process {
+            SupervisedAdapterProcess::Confined(slot) => {
+                if let Ok(mut guard) = slot.try_lock() {
+                    drop(guard.take());
                 }
             }
+            SupervisedAdapterProcess::CleanEnv(slot) => {
+                if let Ok(mut guard) = slot.try_lock() {
+                    drop(guard.take());
+                }
+            }
+            #[cfg(test)]
+            SupervisedAdapterProcess::FailingKill => {}
         }
         if let Ok(mut guard) = self.reader_task.try_lock() {
             if let Some(handle) = guard.take() {

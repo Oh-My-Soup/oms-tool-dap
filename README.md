@@ -13,7 +13,21 @@ The tool is named `debug`. Its `action` argument takes:
 - Inspect: `sessions`, `threads`, `stack_trace`, `scopes`, `variables`, `disassemble`, `read_memory`, `loaded_sources`, `modules`, `output`
 - Control: `launch`, `attach`, `set_breakpoint`, `remove_breakpoint`, `set_instruction_breakpoint`, `continue`, `step_over`, `step_in`, `step_out`, `pause`, `evaluate`, `disconnect`, `terminate`
 
-You need to install a debug adapter, such as `lldb-dap`. None is bundled. The standalone `oms-tool-dap` binary takes its path in `--adapter-bin`, with one `--adapter-arg` per argument. `oms-next` currently registers the tool without an adapter path, so `launch` and `attach` fail there.
+You need to install a debug adapter, such as `lldb-dap`. None is bundled. The standalone `oms-tool-dap` binary takes its path in `--adapter-bin`, with one `--adapter-arg` per argument.
+
+In `oms-next`, list your adapters in the [config](https://github.com/Oh-My-Soup/oms-next/blob/main/docs/cli.md#language-servers-and-debug-adapters). A call chooses one with `adapter`, or by the file extension of `program`. The approval prompt shows the program, working directory, source file and address that a call names, and says when the adapter is not sandboxed. Paths must be in the workspace.
+
+If an adapter ends or does not answer in time during a request, the call reports that the outcome is unknown.
+
+Terminal control sequences, such as colors, are removed from program output, variable values and all other results.
+
+## Sandbox
+
+The debug adapter runs in the Linux sandbox by default. There it can read the workspace and the system libraries. It has no network, cannot write files, start other processes or use `ptrace`, and is limited to 512 MiB of address space. If the system cannot set up the sandbox, the adapter is not started and the call returns an error.
+
+Adapters that start or attach to a real process, such as `lldb-dap`, need more than that. To run one without the sandbox, pass `--unconfined` to the standalone binary, or set `DapExecutionMode::CleanEnvProcess` in `DapToolConfig`. The adapter and the debugged program then have your full access to files and network. The tool description says so.
+
+In both cases the adapter belongs to one session. `DapTool::revoke_session` kills it with its child processes and refuses later calls of that session.
 
 ## Permissions
 

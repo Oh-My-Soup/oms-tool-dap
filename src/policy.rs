@@ -8,16 +8,18 @@ use std::{
     process::ExitStatus,
 };
 
-use oms_confinement::{ChildSlot, ConfinementPolicy, RevocableChildren, Revoked};
+use oms_confinement::{ChildSlot, ConfinementPolicy, GroupSlot, RevocableChildren, Revoked};
 use oms_contracts::{
-    ApprovalSeverity, AuthorizationDomain, CapabilitySpec, FsConstraints, ResourceHandleId,
-    SchedulingClass, SessionId,
+    ApprovalSeverity, AuthorizationDomain, CapabilitySpec, FsConstraints, RelativeResourcePath,
+    ResourceHandleId, SchedulingClass, SessionId,
 };
 use oms_kernel::{
     AuthorityLayers, CapFlags, CapabilitySet, KernelError, ResourceScope, admit_capability,
     delegate_capabilities,
 };
-use oms_platform_fs_safe::{WorkspaceBoundary, WorkspacePathError, check_path_text};
+use oms_platform_fs_safe::{
+    WorkspaceBoundary, WorkspacePathError, check_path_text, normalize_without_parent,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{error::DapError, types::DapEvaluateContext};
@@ -417,7 +419,7 @@ pub fn authorize_debug_action_from_specs(
 /// Authority principal representing a spawned DAP debug adapter subprocess.
 ///
 /// Uses [`oms_kernel::delegate_capabilities`] to enforce transitive non-amplification and
-/// attaches [`oms_confinement::ConfinedChild`] handles for immediate process-group termination on
+/// attaches the adapter processes, confined or not, for immediate process-group termination on
 /// revocation.
 #[derive(Debug)]
 pub struct DapAdapterPrincipal {
@@ -517,10 +519,22 @@ impl DapAdapterPrincipal {
         self.children
             .attach(child_slot)
             .await
-            .map_err(|Revoked| DapError::Revoked {
-                adapter_id: self.adapter_id.clone(),
-                session_id: self.session_id,
-            })
+            .map_err(|Revoked| self.revoked_error())
+    }
+
+    /// Attach an unconfined child so [`Self::revoke_parent`] immediately kills its process group.
+    pub async fn attach_unconfined_child(&self, group_slot: GroupSlot) -> Result<(), DapError> {
+        self.children
+            .attach_group(group_slot)
+            .await
+            .map_err(|Revoked| self.revoked_error())
+    }
+
+    fn revoked_error(&self) -> DapError {
+        DapError::Revoked {
+            adapter_id: self.adapter_id.clone(),
+            session_id: self.session_id,
+        }
     }
 
     /// Revoke parent authority and kill the process tree of every attached adapter.
@@ -565,6 +579,33 @@ impl DapWorkspaceRoot {
             .and_then(|text| self.boundary.resolve(Path::new(text)))
             .map_err(|error| path_error(error, raw))?;
         Ok(contained.absolute)
+    }
+
+    /// Workspace-relative form of a path, without looking at the filesystem.
+    /// [`Self::resolve_contained_path`] still has to check it for symlinks.
+    ///
+    /// # Errors
+    ///
+    /// If the path uses `..` or lies outside the workspace.
+    pub fn relative_without_io(&self, raw: &str) -> Result<RelativeResourcePath, DapError> {
+        let path = check_path_text(raw)
+            .and_then(|text| normalize_without_parent(Path::new(text)))
+            .map_err(|error| path_error(error, raw))?;
+        let canonical_root = self.boundary.canonical_root();
+        let relative = if path.is_relative() {
+            Some(path.as_path())
+        } else {
+            path.strip_prefix(self.as_path())
+                .ok()
+                .or_else(|| path.strip_prefix(canonical_root.as_deref()?).ok())
+        };
+        relative
+            .and_then(Path::to_str)
+            .and_then(|text| RelativeResourcePath::parse(text).ok())
+            .ok_or_else(|| DapError::OutsideWorkspace {
+                target: raw.to_owned(),
+                reason: "use a path relative to the workspace".to_owned(),
+            })
     }
 
     /// Resolve and validate `launch.program`: must lie strictly inside `workspace_root`

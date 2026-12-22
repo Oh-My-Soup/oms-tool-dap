@@ -2,7 +2,8 @@
 
 use oms_confinement::ConfinementError;
 use oms_contracts::SessionId;
-use oms_sdk::SdkError;
+use oms_sdk::{SdkError, sanitize_terminal_text};
+use oms_wire::WireError;
 use thiserror::Error;
 
 /// Unified error type for DAP wire framing, action classification, `oms-kernel` capability
@@ -92,10 +93,16 @@ pub enum DapError {
     /// OS I/O error.
     #[error("DAP I/O error: {0}")]
     Io(String),
+
+    /// The connection ended after a request was sent. The adapter may have carried it out.
+    #[error("DAP connection lost while a request was running: {0}")]
+    ConnectionLost(String),
 }
 
 impl From<DapError> for SdkError {
     fn from(err: DapError) -> Self {
+        // The message can quote text of the adapter or the debugged program.
+        let message = sanitize_terminal_text(&err.to_string());
         match err {
             DapError::CapabilityDenied { .. }
             | DapError::AuthorityAmplification { .. }
@@ -104,10 +111,14 @@ impl From<DapError> for SdkError {
             | DapError::SessionMismatch { .. }
             | DapError::InvalidPolicy { .. }
             | DapError::Confinement(_)
-            | DapError::OutsideWorkspace { .. } => Self::CapabilityDenied(err.to_string()),
-            DapError::SessionNotFound(_) => Self::NotFound(err.to_string()),
-            DapError::InvalidArgument(_) => Self::InvalidArgument(err.to_string()),
-            other => Self::Internal(other.to_string()),
+            | DapError::OutsideWorkspace { .. } => Self::CapabilityDenied(message),
+            DapError::SessionNotFound(_) => Self::NotFound(message),
+            DapError::InvalidArgument(_) => Self::InvalidArgument(message),
+            DapError::Timeout { .. } => Self::TimedOut(message),
+            DapError::ConnectionLost(_) => {
+                Self::ConnectionLost(WireError::ConnectionClosed(message))
+            }
+            _ => Self::Internal(message),
         }
     }
 }

@@ -522,6 +522,18 @@ fn handle_request<W: Write>(
                 }
             }
 
+            if expr == "emit_color_output" {
+                // One escape sequence is split over two events.
+                for chunk in ["\x1b[32mpassed\x1b[", "0m\n"] {
+                    send_event(
+                        state,
+                        out,
+                        "output",
+                        json!({ "category": "stdout", "output": chunk }),
+                    )?;
+                }
+            }
+
             let val = if expr.trim() == "counter + 1" {
                 "43".to_owned()
             } else {

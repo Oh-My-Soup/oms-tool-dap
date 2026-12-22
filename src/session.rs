@@ -38,11 +38,22 @@ use crate::{
 /// Execution backend mode for spawned DAP debug adapter subprocesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DapExecutionMode {
-    /// Clean-environment process-group spawn (`env_clear` + sanitized allowlist + `setpgid(0, 0)`).
-    #[default]
+    /// Unconfined process in its own process group, with a clean environment. The adapter and the
+    /// debugged program have the full access of the user, so this must be an explicit choice.
     CleanEnvProcess,
-    /// Fail-closed Linux Landlock + seccomp-BPF confinement via `oms_confinement::spawn_confined`.
+    /// Linux Landlock + seccomp-BPF confinement with read access to the workspace, and without
+    /// network, file writes, subprocesses or `ptrace`. If the system cannot confine the adapter,
+    /// it is not started.
+    #[default]
     OsConfined,
+}
+
+/// How to run one adapter, instead of the way set for all adapters of the manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterRuntime {
+    pub execution_mode: DapExecutionMode,
+    /// Environment of the adapter. `None` for a minimal one without the user's `HOME` and `PATH`.
+    pub env: Option<Vec<(String, String)>>,
 }
 
 /// Launch request parameters for [`DapSessionManager::launch`].
@@ -58,6 +69,7 @@ pub struct DapLaunchRequest {
     pub stop_on_entry: bool,
     pub accepts_directory_program: bool,
     pub principal: Option<Arc<DapAdapterPrincipal>>,
+    pub runtime: Option<AdapterRuntime>,
 }
 
 /// Attach request parameters for [`DapSessionManager::attach`].
@@ -72,6 +84,7 @@ pub struct DapAttachRequest {
     pub port: Option<u16>,
     pub cwd: Option<String>,
     pub principal: Option<Arc<DapAdapterPrincipal>>,
+    pub runtime: Option<AdapterRuntime>,
 }
 
 struct ManagedDapSession {
@@ -211,8 +224,17 @@ impl DapSessionManager {
         adapter_program: &Path,
         adapter_args: &[String],
         principal: Option<Arc<DapAdapterPrincipal>>,
+        runtime: Option<AdapterRuntime>,
     ) -> Result<Arc<DapClient>, DapError> {
-        let client = match self.execution_mode {
+        let mut client_config = self.client_config.clone();
+        let mut execution_mode = self.execution_mode;
+        if let Some(runtime) = runtime {
+            execution_mode = runtime.execution_mode;
+            if let Some(env) = runtime.env {
+                client_config.allowed_env = env;
+            }
+        }
+        let client = match execution_mode {
             DapExecutionMode::CleanEnvProcess => {
                 DapClient::spawn_clean_env(
                     adapter_name,
@@ -220,7 +242,7 @@ impl DapSessionManager {
                     adapter_program,
                     adapter_args,
                     principal,
-                    self.client_config.clone(),
+                    client_config,
                 )
                 .await?
             }
@@ -234,7 +256,7 @@ impl DapSessionManager {
                     ConfinementPolicy::new(adapter_program, principal.auth_domain.as_str())
                         .with_allow_network(principal.granted_caps.flags.network_connect)
                         .with_allow_subprocess(false)
-                        .with_allowed_env(self.client_config.allowed_env.clone());
+                        .with_allowed_env(client_config.allowed_env.clone());
                 if self.workspace.as_path().is_dir() {
                     policy = policy
                         .with_read_only_path(self.workspace.as_path())
@@ -245,7 +267,7 @@ impl DapSessionManager {
                     principal,
                     policy,
                     adapter_args,
-                    self.client_config.clone(),
+                    client_config,
                 )
                 .await?
             }
@@ -309,6 +331,7 @@ impl DapSessionManager {
                 &req.adapter_program,
                 &req.adapter_args,
                 req.principal,
+                req.runtime,
             )
             .await?;
 
@@ -430,6 +453,7 @@ impl DapSessionManager {
                 &req.adapter_program,
                 &req.adapter_args,
                 req.principal,
+                req.runtime,
             )
             .await?;
 

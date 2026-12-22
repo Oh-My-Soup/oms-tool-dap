@@ -10,7 +10,11 @@
 //!   requiring explicit `DebugControl` / `ProcessSpawn` authority).
 //! - Fail-closed workspace path containment on `launch.program`, `cwd`, and breakpoint `file` paths.
 //! - Multi-session registry keyed by `session_id` with bounded output ring buffer and clean
-//!   adapter process-group termination on `disconnect`, `terminate`, or `Drop`.
+//!   adapter process-group termination on `disconnect`, `terminate`, `Drop`, or revocation
+//!   ([`DapTool::revoke_session`]).
+//! - Adapters run in the OS sandbox unless [`DapExecutionMode::CleanEnvProcess`] is chosen. If the
+//!   system cannot confine an adapter, it is not started.
+//! - Terminal control sequences are removed from every result and error.
 
 #![forbid(unsafe_code)]
 
@@ -43,8 +47,10 @@ pub use policy::{
     WORKSPACE_ROOT_HANDLE, authorize_debug_action_from_specs, authorize_debug_action_with_kernel,
     classify_debug_action, is_readonly_action_name,
 };
-pub use session::{DapAttachRequest, DapExecutionMode, DapLaunchRequest, DapSessionManager};
-pub use tool::{DAP_TOOL_ID, DapTool, DapToolConfig};
+pub use session::{
+    AdapterRuntime, DapAttachRequest, DapExecutionMode, DapLaunchRequest, DapSessionManager,
+};
+pub use tool::{DAP_TOOL_ID, DapTool, DapToolConfig, DebugAdapter};
 pub use types::{
     BoundedOutputRing, DEFAULT_MAX_BUFFERED_EVENTS, DEFAULT_MAX_OUTPUT_BYTES, DapBreakpointRecord,
     DapBufferedEvent, DapCapabilities, DapContinueOutcome, DapDisassembledInstruction,

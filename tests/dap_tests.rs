@@ -27,8 +27,9 @@ use oms_sdk::{
 use oms_tool_dap::{
     DAP_TOOL_ID, DEBUG_READONLY_ACTIONS, DapAdapterPrincipal, DapClientConfig, DapError,
     DapEvaluateContext, DapExecutionMode, DapLaunchRequest, DapSessionManager, DapSessionStatus,
-    DapTool, DapToolConfig, DebugAction, MODULE_ID, authorize_debug_action_with_kernel,
-    classify_debug_action, is_readonly_action_name, module_manifest_toml, read_dap_frame,
+    DapTool, DapToolConfig, DebugAction, DebugAdapter, MODULE_ID,
+    authorize_debug_action_with_kernel, classify_debug_action, is_readonly_action_name,
+    module_manifest_toml, read_dap_frame,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use tokio::io::BufReader;
@@ -46,6 +47,7 @@ fn make_ctx(call_id: u64) -> ToolExecutionContext {
         host_caps: Arc::new(DenyAllHostCapProxy::new("unused in dap test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
     }
 }
 
@@ -144,6 +146,7 @@ async fn test_1_live_stdio_dap_roundtrip_launch_breakpoint_inspect_eval_continue
                 stop_on_entry: false,
                 accepts_directory_program: false,
                 principal: Some(Arc::clone(&principal)),
+                runtime: None,
             },
         )
         .await
@@ -503,6 +506,7 @@ async fn test_2_action_classifier_and_oms_kernel_capability_admission() {
             stop_on_entry: true,
             accepts_directory_program: false,
             principal: None,
+            runtime: None,
         },
     )
     .await
@@ -640,6 +644,7 @@ async fn test_3_outside_workspace_launch_program_and_breakpoint_paths_rejected_f
                     stop_on_entry: false,
                     accepts_directory_program: false,
                     principal: None,
+                    runtime: None,
                 },
             )
             .await
@@ -668,6 +673,7 @@ async fn test_3_outside_workspace_launch_program_and_breakpoint_paths_rejected_f
             stop_on_entry: true,
             accepts_directory_program: false,
             principal: None,
+            runtime: None,
         },
     )
     .await
@@ -721,6 +727,7 @@ async fn test_4_multi_session_registry_bounded_output_ring_and_cross_session_iso
             stop_on_entry: true,
             accepts_directory_program: false,
             principal: None,
+            runtime: None,
         },
     )
     .await
@@ -739,6 +746,7 @@ async fn test_4_multi_session_registry_bounded_output_ring_and_cross_session_iso
             stop_on_entry: true,
             accepts_directory_program: false,
             principal: None,
+            runtime: None,
         },
     )
     .await
@@ -866,6 +874,7 @@ async fn test_6_transitive_adapter_attenuation_and_parent_revocation_kills_adapt
             stop_on_entry: true,
             accepts_directory_program: false,
             principal: Some(Arc::clone(&principal)),
+            runtime: None,
         },
     )
     .await
@@ -1224,6 +1233,7 @@ async fn h10_attach_rejects_pid_zero_port_zero_and_unsafe_host_fail_closed() {
                 port: None,
                 cwd: None,
                 principal: None,
+                runtime: None,
             },
         )
         .await
@@ -1244,6 +1254,7 @@ async fn h10_attach_rejects_pid_zero_port_zero_and_unsafe_host_fail_closed() {
                 port: Some(0),
                 cwd: None,
                 principal: None,
+                runtime: None,
             },
         )
         .await
@@ -1273,6 +1284,7 @@ async fn h10_attach_rejects_pid_zero_port_zero_and_unsafe_host_fail_closed() {
                     port: Some(9229),
                     cwd: None,
                     principal: None,
+                    runtime: None,
                 },
             )
             .await
@@ -1284,4 +1296,276 @@ async fn h10_attach_rejects_pid_zero_port_zero_and_unsafe_host_fail_closed() {
             "expected InvalidArgument for host `{bad_host:?}`, got {err_host:?}"
         );
     }
+}
+
+fn launch_args(dap_session_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "action": "launch",
+        "session_id": dap_session_id,
+        "program": "app",
+        "stop_on_entry": true
+    })
+}
+
+/// Launch with an adapter that writes a file and exits. Returns whether the file exists.
+async fn adapter_can_write_file(mode: Option<DapExecutionMode>) -> bool {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").unwrap();
+    let marker = tmp.path().join("written-by-adapter");
+    let mut config = DapToolConfig::new(tmp.path()).with_adapter_command(
+        "writer",
+        "/bin/sh",
+        ["-c".to_owned(), format!("echo x > '{}'", marker.display())],
+    );
+    if let Some(mode) = mode {
+        config = config.with_execution_mode(mode);
+    }
+    DapTool::new(config)
+        .execute(
+            make_invocation(SessionId::new(1), 1, launch_args("one"), Vec::new()),
+            make_ctx(1),
+        )
+        .await
+        .expect_err("the adapter exits without answering");
+    marker.exists()
+}
+
+#[tokio::test]
+async fn adapters_are_confined_unless_the_caller_chooses_otherwise() {
+    assert!(!adapter_can_write_file(None).await);
+    assert!(adapter_can_write_file(Some(DapExecutionMode::CleanEnvProcess)).await);
+}
+
+fn adapter(name: &str, languages: &[&str], execution_mode: DapExecutionMode) -> DebugAdapter {
+    DebugAdapter {
+        name: name.to_owned(),
+        program: mock_dap_adapter_bin(),
+        args: Vec::new(),
+        languages: languages
+            .iter()
+            .map(|&language| language.to_owned())
+            .collect(),
+        execution_mode,
+        env: None,
+    }
+}
+
+#[tokio::test]
+async fn a_launch_asks_for_its_paths_and_for_what_its_adapter_can_do() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app.py"), b"print()").unwrap();
+    std::fs::create_dir(tmp.path().join("data")).unwrap();
+    let tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter(adapter("native", &[], DapExecutionMode::OsConfined))
+            .with_adapter(adapter(
+                "debugpy",
+                &["python"],
+                DapExecutionMode::CleanEnvProcess,
+            )),
+    );
+    let capabilities = |args: &serde_json::Value| tool.invocation_capabilities(args);
+    let paths = |args: &serde_json::Value| -> Vec<String> {
+        capabilities(args)
+            .expect("capabilities")
+            .into_iter()
+            .filter_map(|capability| match capability {
+                CapabilitySpec::FsRead { subpath, .. } => {
+                    Some(subpath.expect("a named path").as_str().to_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let is_unconfined = |args: &serde_json::Value| {
+        capabilities(args)
+            .expect("capabilities")
+            .iter()
+            .any(|capability| {
+                matches!(
+                    capability,
+                    CapabilitySpec::FsWrite { root_handle, .. }
+                        if root_handle.as_str() == oms_contracts::HOST_FILESYSTEM_HANDLE
+                )
+            })
+    };
+
+    let script = serde_json::json!({
+        "action": "launch",
+        "program": format!("{}/app.py", tmp.path().display()),
+        "cwd": "./data",
+    });
+    assert_eq!(paths(&script), ["app.py", "data"]);
+    assert!(is_unconfined(&script));
+    let binary = serde_json::json!({ "action": "launch", "program": "app" });
+    assert!(!is_unconfined(&binary));
+    let breakpoint =
+        serde_json::json!({ "action": "set_breakpoint", "file": "src/../app.py", "line": 1 });
+    assert!(capabilities(&breakpoint).is_err(), "`..` is refused");
+
+    let attach = serde_json::json!({
+        "action": "attach", "adapter": "debugpy", "host": "127.0.0.1", "port": 5678
+    });
+    assert!(
+        capabilities(&attach)
+            .expect("capabilities")
+            .iter()
+            .any(|capability| matches!(
+                capability,
+                CapabilitySpec::NetworkConnect { origin, .. } if origin == "tcp://127.0.0.1:5678"
+            ))
+    );
+    let unknown = serde_json::json!({ "action": "launch", "program": "app", "adapter": "gdb" });
+    let error = capabilities(&unknown).expect_err("no such adapter");
+    assert!(error.to_string().contains("native, debugpy"), "{error}");
+
+    let session = SessionId::new(1);
+    let granted = capabilities(&script).expect("capabilities");
+    let result = tool
+        .execute(make_invocation(session, 1, script, granted), make_ctx(1))
+        .await
+        .expect("launch");
+    assert_eq!(result.details_json["snapshot"]["adapter"], "debugpy");
+    tool.shutdown_all().await;
+}
+
+#[test]
+fn calls_on_one_debug_session_share_a_lock_and_others_do_not() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = DapTool::new(DapToolConfig::new(tmp.path()));
+    let footprint = |args: serde_json::Value| tool.invocation_footprint(&args).expect("footprint");
+    let first = footprint(serde_json::json!({ "action": "continue", "session_id": "a" }));
+    let same = footprint(serde_json::json!({ "action": "pause", "session_id": "a" }));
+    let other = footprint(serde_json::json!({ "action": "pause", "session_id": "b" }));
+    assert_eq!(first.exclusive_lock_keys, same.exclusive_lock_keys);
+    assert_ne!(first.exclusive_lock_keys, other.exclusive_lock_keys);
+    let unnamed = footprint(serde_json::json!({ "action": "continue" }));
+    assert_eq!(unnamed.write_resources, first.read_resources);
+}
+
+#[tokio::test]
+async fn an_adapter_that_ends_during_a_request_leaves_the_outcome_unknown() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").unwrap();
+    let tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            // It ends after it has read the start of the first request.
+            .with_adapter_command("ends", "/bin/sh", ["-c", "read -r line"])
+            .with_execution_mode(DapExecutionMode::CleanEnvProcess),
+    );
+    let error = tool
+        .execute(
+            make_invocation(SessionId::new(1), 1, launch_args("one"), Vec::new()),
+            make_ctx(1),
+        )
+        .await
+        .expect_err("the adapter is gone");
+    assert!(matches!(&error, SdkError::ConnectionLost(_)), "{error:?}");
+
+    let missing = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter_command("missing", "/nonexistent/adapter", [""; 0])
+            .with_execution_mode(DapExecutionMode::CleanEnvProcess),
+    );
+    let error = missing
+        .execute(
+            make_invocation(SessionId::new(1), 1, launch_args("one"), Vec::new()),
+            make_ctx(1),
+        )
+        .await
+        .expect_err("there is no such adapter");
+    assert!(matches!(&error, SdkError::Internal(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn revoking_a_session_kills_its_adapters_in_both_modes() {
+    for mode in [
+        DapExecutionMode::OsConfined,
+        DapExecutionMode::CleanEnvProcess,
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("app"), b"bin").unwrap();
+        let tool = DapTool::new(
+            DapToolConfig::new(tmp.path())
+                .with_adapter_command("mock", mock_dap_adapter_bin(), std::iter::empty::<String>())
+                .with_execution_mode(mode),
+        );
+        let (revoked, other) = (SessionId::new(1), SessionId::new(2));
+        let run = |session: SessionId, call_id: u64, args: serde_json::Value| {
+            tool.execute(
+                make_invocation(session, call_id, args, Vec::new()),
+                make_ctx(call_id),
+            )
+        };
+        run(revoked, 1, launch_args("one")).await.expect("launch");
+        run(revoked, 2, launch_args("two")).await.expect("launch");
+        run(other, 3, launch_args("three")).await.expect("launch");
+
+        let killed = tool.revoke_session(revoked).await.expect("revoke");
+        assert_eq!(killed.len(), 2, "{mode:?}: both adapters must be killed");
+
+        for args in [
+            serde_json::json!({ "action": "threads" }),
+            launch_args("four"),
+        ] {
+            let denied = run(revoked, 4, args)
+                .await
+                .expect_err("a revoked session must stay without an adapter");
+            assert!(
+                matches!(&denied, SdkError::CapabilityDenied(reason) if reason.contains("revoked")),
+                "{mode:?}: got {denied:?}"
+            );
+        }
+        run(other, 5, serde_json::json!({ "action": "threads" }))
+            .await
+            .expect("another session keeps its adapter");
+        tool.shutdown_all().await;
+    }
+}
+
+#[tokio::test]
+async fn results_contain_no_terminal_control_sequences() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").unwrap();
+    let tool = DapTool::new(DapToolConfig::new(tmp.path()).with_adapter_command(
+        "mock",
+        mock_dap_adapter_bin(),
+        std::iter::empty::<String>(),
+    ));
+    let run = |call_id: u64, args: serde_json::Value| {
+        tool.execute(
+            make_invocation(SessionId::new(1), call_id, args, Vec::new()),
+            make_ctx(call_id),
+        )
+    };
+    run(1, launch_args("one")).await.expect("launch");
+    run(
+        2,
+        serde_json::json!({ "action": "evaluate", "expression": "emit_color_output" }),
+    )
+    .await
+    .expect("evaluate");
+
+    let value = run(
+        3,
+        serde_json::json!({ "action": "evaluate", "expression": "\u{1b}[31mred\u{1b}[0m" }),
+    )
+    .await
+    .expect("evaluate");
+    assert_eq!(
+        value.details_json["evaluation"]["result"],
+        "[repl] red => 42"
+    );
+    let output = run(4, serde_json::json!({ "action": "output" }))
+        .await
+        .expect("output");
+    for (result, expected) in [(&value, "[repl] red => 42"), (&output, "passed\n")] {
+        let ContentBlock::Text { text } = &result.content_blocks[0] else {
+            panic!("expected text, got {:?}", result.content_blocks);
+        };
+        assert!(text.contains(expected), "got {text:?}");
+        assert!(!text.contains('\u{1b}'), "got {text:?}");
+        assert!(!result.details_json.to_string().contains("\\u001b"));
+    }
+    tool.shutdown_all().await;
 }
