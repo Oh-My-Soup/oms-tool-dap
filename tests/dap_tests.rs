@@ -3,8 +3,16 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
 use async_trait::async_trait;
-use oms_confinement::{spawn_confined, ConfinementPolicy};
+use oms_confinement::{ConfinementPolicy, spawn_confined};
 use oms_contracts::{
     ApprovalSeverity, AuthorizationDomain, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock,
     ContractSlot, FsConstraints, LogicalCallId, ModuleId, ModuleManifest, ModuleTransport,
@@ -13,22 +21,17 @@ use oms_contracts::{
 };
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::{
-    default_handshake_info, CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool,
-    ToolExecutionContext,
+    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
+    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool, ToolExecutionContext,
+    default_handshake_info,
 };
 use oms_tool_dap::{
-    authorize_debug_action_with_kernel, classify_debug_action, is_readonly_action_name,
-    module_manifest_toml, read_dap_frame, DapAdapterPrincipal, DapClientConfig, DapError,
+    DAP_TOOL_ID, DEBUG_READONLY_ACTIONS, DapAdapterPrincipal, DapClientConfig, DapError,
     DapEvaluateContext, DapExecutionMode, DapLaunchRequest, DapSessionManager, DapSessionStatus,
-    DapTool, DapToolConfig, DebugAction, DAP_TOOL_ID, DEBUG_READONLY_ACTIONS, MODULE_ID,
+    DapTool, DapToolConfig, DebugAction, MODULE_ID, authorize_debug_action_with_kernel,
+    classify_debug_action, is_readonly_action_name, module_manifest_toml, read_dap_frame,
 };
 use oms_wire::{WireDeadlines, WireLimits};
-use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
 use tokio::io::BufReader;
 
 fn mock_dap_adapter_bin() -> PathBuf {
@@ -193,12 +196,7 @@ async fn test_1_live_stdio_dap_roundtrip_launch_breakpoint_inspect_eval_continue
 
     // 3. continue -> hits breakpoint (`stopped` event buffered!)
     let hit = mgr
-        .continue_exec(
-            oms_session,
-            Some("debug-1"),
-            None,
-            Duration::from_secs(3),
-        )
+        .continue_exec(oms_session, Some("debug-1"), None, Duration::from_secs(3))
         .await
         .expect("continue to breakpoint");
     assert!(!hit.timed_out);
@@ -311,7 +309,12 @@ async fn test_1_live_stdio_dap_roundtrip_launch_breakpoint_inspect_eval_continue
 
     // 9. step_over advances line 24 -> 25
     let stepped = mgr
-        .step_over(oms_session, Some("debug-1"), Some(1), Duration::from_secs(3))
+        .step_over(
+            oms_session,
+            Some("debug-1"),
+            Some(1),
+            Duration::from_secs(3),
+        )
         .await
         .expect("step_over");
     assert_eq!(stepped.state, DapSessionStatus::Stopped);
@@ -445,36 +448,46 @@ async fn test_2_action_classifier_and_oms_kernel_capability_admission() {
     };
 
     // Kernel check directly:
-    assert!(authorize_debug_action_with_kernel(
-        &classify_debug_action(DebugAction::StackTrace, None),
-        &readonly_layers,
-        scope
-    )
-    .is_ok());
-    assert!(authorize_debug_action_with_kernel(
-        &classify_debug_action(DebugAction::Variables, None),
-        &readonly_layers,
-        scope
-    )
-    .is_ok());
-    assert!(authorize_debug_action_with_kernel(
-        &classify_debug_action(DebugAction::Attach, None),
-        &readonly_layers,
-        scope
-    )
-    .is_err());
-    assert!(authorize_debug_action_with_kernel(
-        &classify_debug_action(DebugAction::Launch, None),
-        &readonly_layers,
-        scope
-    )
-    .is_err());
-    assert!(authorize_debug_action_with_kernel(
-        &classify_debug_action(DebugAction::Evaluate, Some(DapEvaluateContext::Repl)),
-        &readonly_layers,
-        scope
-    )
-    .is_err());
+    assert!(
+        authorize_debug_action_with_kernel(
+            &classify_debug_action(DebugAction::StackTrace, None),
+            &readonly_layers,
+            scope
+        )
+        .is_ok()
+    );
+    assert!(
+        authorize_debug_action_with_kernel(
+            &classify_debug_action(DebugAction::Variables, None),
+            &readonly_layers,
+            scope
+        )
+        .is_ok()
+    );
+    assert!(
+        authorize_debug_action_with_kernel(
+            &classify_debug_action(DebugAction::Attach, None),
+            &readonly_layers,
+            scope
+        )
+        .is_err()
+    );
+    assert!(
+        authorize_debug_action_with_kernel(
+            &classify_debug_action(DebugAction::Launch, None),
+            &readonly_layers,
+            scope
+        )
+        .is_err()
+    );
+    assert!(
+        authorize_debug_action_with_kernel(
+            &classify_debug_action(DebugAction::Evaluate, Some(DapEvaluateContext::Repl)),
+            &readonly_layers,
+            scope
+        )
+        .is_err()
+    );
 
     // Live `DapTool` check with an already-paused debug session:
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -581,7 +594,9 @@ async fn test_2_action_classifier_and_oms_kernel_capability_admission() {
                 make_ctx(9),
             )
             .await
-            .expect_err(&format!("{denied_args} MUST be denied under read-only grant"));
+            .expect_err(&format!(
+                "{denied_args} MUST be denied under read-only grant"
+            ));
         assert!(
             matches!(err, SdkError::CapabilityDenied(_)),
             "expected CapabilityDenied for {denied_args}, got {err:?}"
@@ -669,7 +684,12 @@ async fn test_3_outside_workspace_launch_program_and_breakpoint_paths_rejected_f
     .await
     .expect("valid launch");
 
-    for bad_bp_file in ["/etc/passwd", "../escape.c", "~/.gdbinit", "symlink_escape_bin"] {
+    for bad_bp_file in [
+        "/etc/passwd",
+        "../escape.c",
+        "~/.gdbinit",
+        "symlink_escape_bin",
+    ] {
         let err = mgr
             .set_breakpoint(oms_session, Some("valid-1"), bad_bp_file, 10, None, None)
             .await
@@ -781,7 +801,8 @@ async fn test_4_multi_session_registry_bounded_output_ring_and_cross_session_iso
 
 #[tokio::test]
 async fn test_5_dap_oversize_content_length_frame_rejected_pre_allocation() {
-    let huge_dap = b"Content-Length: 1099511627776\r\n\r\n{\"seq\":1,\"type\":\"event\",\"event\":\"output\"}";
+    let huge_dap =
+        b"Content-Length: 1099511627776\r\n\r\n{\"seq\":1,\"type\":\"event\",\"event\":\"output\"}";
     let mut reader = BufReader::new(&huge_dap[..]);
     let err = read_dap_frame(&mut reader, 16 * 1024, 16 * 1024 * 1024)
         .await
@@ -1111,8 +1132,9 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
 
 #[test]
 fn c3_dap_workspace_root_rejects_dangling_symlink_and_lazy_canonicalizes_root() {
-    use oms_tool_dap::DapWorkspaceRoot;
     use std::os::unix::fs::symlink;
+
+    use oms_tool_dap::DapWorkspaceRoot;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws_path = tmp.path().join("future_ws");
@@ -1226,7 +1248,9 @@ async fn h10_attach_rejects_pid_zero_port_zero_and_unsafe_host_fail_closed() {
                 },
             )
             .await
-            .expect_err(&format!("unsafe attach host `{bad_host:?}` MUST fail closed"));
+            .expect_err(&format!(
+                "unsafe attach host `{bad_host:?}` MUST fail closed"
+            ));
         assert!(
             matches!(err_host, DapError::InvalidArgument(_)),
             "expected InvalidArgument for host `{bad_host:?}`, got {err_host:?}"

@@ -3,19 +3,8 @@
 //! `oms-kernel` capability admission, fail-closed workspace path containment, and structured
 //! output rendering (faithful to upstream `oh-my-soup/packages/coding-agent/src/tools/debug.ts`).
 
-use crate::client::{DapClientConfig, DEFAULT_DAP_REQUEST_TIMEOUT};
-use crate::error::DapError;
-use crate::framing::DEFAULT_MAX_FRAME_BYTES;
-use crate::policy::{
-    authorize_debug_action_from_specs, authorize_debug_action_with_kernel, classify_debug_action,
-    DapAdapterPrincipal, DebugAction, DebugActionClassification, DAP_ADAPTER_PROGRAM_HANDLE,
-    DEBUG_CONTROL_HANDLE, WORKSPACE_ROOT_HANDLE,
-};
-use crate::session::{DapAttachRequest, DapExecutionMode, DapLaunchRequest, DapSessionManager};
-use crate::types::{
-    DapContinueOutcome, DapEvaluateContext, DapSessionStatus, DapSessionSummary,
-    DEFAULT_MAX_OUTPUT_BYTES,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use oms_contracts::{
@@ -26,11 +15,24 @@ use oms_contracts::{
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
-use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
+
+use crate::{
+    client::{DEFAULT_DAP_REQUEST_TIMEOUT, DapClientConfig},
+    error::DapError,
+    framing::DEFAULT_MAX_FRAME_BYTES,
+    policy::{
+        DAP_ADAPTER_PROGRAM_HANDLE, DEBUG_CONTROL_HANDLE, DapAdapterPrincipal, DebugAction,
+        DebugActionClassification, WORKSPACE_ROOT_HANDLE, authorize_debug_action_from_specs,
+        authorize_debug_action_with_kernel, classify_debug_action,
+    },
+    session::{DapAttachRequest, DapExecutionMode, DapLaunchRequest, DapSessionManager},
+    types::{
+        DEFAULT_MAX_OUTPUT_BYTES, DapContinueOutcome, DapEvaluateContext, DapSessionStatus,
+        DapSessionSummary,
+    },
+};
 
 /// Canonical tool identifier advertised by [`DapTool`].
 pub const DAP_TOOL_ID: &str = "debug";
@@ -245,10 +247,7 @@ impl DapTool {
     }
 
     /// Construct a [`DapTool`] sharing a pre-existing [`DapSessionManager`].
-    pub fn with_session_manager(
-        config: DapToolConfig,
-        manager: Arc<DapSessionManager>,
-    ) -> Self {
+    pub fn with_session_manager(config: DapToolConfig, manager: Arc<DapSessionManager>) -> Self {
         Self {
             config,
             manager: Mutex::new(Some(manager)),
@@ -317,7 +316,8 @@ impl DapTool {
                     invocation.session_id.as_u64()
                 ))
                 .map_err(|e| DapError::InvalidArgument(e.to_string()))?;
-                let requested = classification.required_kernel_capability_set(self.config.workspace_scope);
+                let requested =
+                    classification.required_kernel_capability_set(self.config.workspace_scope);
                 let principal = DapAdapterPrincipal::attenuate(
                     &self.config.default_adapter_name,
                     invocation.session_id,
@@ -386,11 +386,7 @@ fn format_continue_outcome(outcome: &DapContinueOutcome, verb: &str) -> String {
     } else if outcome.state == DapSessionStatus::Stopped {
         lines.push(format!(
             "{verb} stopped (reason={}).",
-            outcome
-                .snapshot
-                .stop_reason
-                .as_deref()
-                .unwrap_or("unknown")
+            outcome.snapshot.stop_reason.as_deref().unwrap_or("unknown")
         ));
     } else if outcome.state == DapSessionStatus::Terminated {
         lines.push(format!(
@@ -663,18 +659,16 @@ impl Tool for DapTool {
                         input.hit_condition,
                     )
                     .await?;
-                let lines: Vec<String> = std::iter::once(format!(
-                    "Breakpoints for {}:",
-                    source_path.display()
-                ))
-                .chain(breakpoints.iter().map(|bp| {
-                    format!(
-                        "- line {}: {}",
-                        bp.line,
-                        if bp.verified { "verified" } else { "pending" }
-                    )
-                }))
-                .collect();
+                let lines: Vec<String> =
+                    std::iter::once(format!("Breakpoints for {}:", source_path.display()))
+                        .chain(breakpoints.iter().map(|bp| {
+                            format!(
+                                "- line {}: {}",
+                                bp.line,
+                                if bp.verified { "verified" } else { "pending" }
+                            )
+                        }))
+                        .collect();
                 Ok(build_dap_output(
                     lines.join("\n"),
                     &classification,
@@ -851,7 +845,10 @@ impl Tool for DapTool {
                             .as_ref()
                             .and_then(|s| s.path.as_deref().or(s.name.as_deref()))
                             .unwrap_or("<unknown>");
-                        lines.push(format!("- #{} {} @ {}:{}:{}", f.id, f.name, loc, f.line, f.column));
+                        lines.push(format!(
+                            "- #{} {} @ {}:{}:{}",
+                            f.id, f.name, loc, f.line, f.column
+                        ));
                     }
                 }
                 Ok(build_dap_output(
@@ -985,7 +982,10 @@ impl Tool for DapTool {
                     .as_deref()
                     .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
                     .map_or(0, |b| b.len());
-                let text = format!("Memory at {}: {} readable byte(s)", mem.address, decoded_len);
+                let text = format!(
+                    "Memory at {}: {} readable byte(s)",
+                    mem.address, decoded_len
+                );
                 Ok(build_dap_output(
                     text,
                     &classification,
@@ -1063,7 +1063,14 @@ impl Tool for DapTool {
                 } else {
                     sessions
                         .iter()
-                        .map(|s| format!("{}: {} (adapter={})", s.session_id, s.status.as_str(), s.adapter))
+                        .map(|s| {
+                            format!(
+                                "{}: {} (adapter={})",
+                                s.session_id,
+                                s.status.as_str(),
+                                s.adapter
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join("\n")
                 };

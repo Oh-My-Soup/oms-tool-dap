@@ -3,23 +3,28 @@
 //! and fail-closed workspace path containment (`DapWorkspaceRoot`)
 //! (RFC-0001 v5 §4.3, §4.4 Slot 3, R6, R15, Phase 3).
 
-use crate::error::DapError;
-use crate::types::DapEvaluateContext;
+use std::{
+    path::{Component, Path, PathBuf},
+    process::ExitStatus,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
 use oms_confinement::{ConfinedChild, ConfinementPolicy};
 use oms_contracts::{
     ApprovalSeverity, AuthorizationDomain, CapabilitySpec, FsConstraints, ResourceHandleId,
     SchedulingClass, SessionId,
 };
 use oms_kernel::{
-    admit_capability, delegate_capabilities, AuthorityLayers, CapFlags, CapabilitySet, KernelError,
-    ResourceScope,
+    AuthorityLayers, CapFlags, CapabilitySet, KernelError, ResourceScope, admit_capability,
+    delegate_capabilities,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path, PathBuf};
-use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use tokio::sync::Mutex;
+
+use crate::{error::DapError, types::DapEvaluateContext};
 
 /// Canonical program handle for spawned DAP debug adapter binaries.
 pub const DAP_ADAPTER_PROGRAM_HANDLE: &str = "dap-adapter";
@@ -643,12 +648,12 @@ impl DapWorkspaceRoot {
             verify_no_symlink_escape(&effective_path, effective_root, cr, raw)?;
         }
 
-        let rel = effective_path
-            .strip_prefix(effective_root)
-            .map_err(|_| DapError::OutsideWorkspace {
+        let rel = effective_path.strip_prefix(effective_root).map_err(|_| {
+            DapError::OutsideWorkspace {
                 target: raw.to_owned(),
                 reason: "path is not beneath workspace root".to_owned(),
-            })?;
+            }
+        })?;
 
         Ok(if rel.as_os_str().is_empty() {
             self.lexical_root.clone()

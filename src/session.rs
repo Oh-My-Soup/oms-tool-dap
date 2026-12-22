@@ -7,24 +7,33 @@
 //! - Bounded output ring buffer per debug session (`output`).
 //! - Clean adapter subprocess termination on `disconnect`, `terminate`, or `Drop`.
 
-use crate::client::{DapClient, DapClientConfig};
-use crate::error::DapError;
-use crate::policy::{DapAdapterPrincipal, DapWorkspaceRoot};
-use crate::types::{
-    DapBreakpointRecord, DapBufferedEvent, DapCapabilities, DapContinueOutcome,
-    DapDisassembledInstruction, DapEvaluateContext, DapEvaluateResponse,
-    DapInstructionBreakpointRecord, DapModule, DapReadMemoryResponse, DapScope, DapSessionStatus,
-    DapSessionSummary, DapSource, DapSourceBreakpoint, DapStackFrame, DapThread, DapVariable,
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
+
 use oms_confinement::ConfinementPolicy;
 use oms_contracts::SessionId;
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
+
+use crate::{
+    client::{DapClient, DapClientConfig},
+    error::DapError,
+    policy::{DapAdapterPrincipal, DapWorkspaceRoot},
+    types::{
+        DapBreakpointRecord, DapBufferedEvent, DapCapabilities, DapContinueOutcome,
+        DapDisassembledInstruction, DapEvaluateContext, DapEvaluateResponse,
+        DapInstructionBreakpointRecord, DapModule, DapReadMemoryResponse, DapScope,
+        DapSessionStatus, DapSessionSummary, DapSource, DapSourceBreakpoint, DapStackFrame,
+        DapThread, DapVariable,
+    },
+};
 
 /// Execution backend mode for spawned DAP debug adapter subprocesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -339,9 +348,7 @@ impl DapSessionManager {
                     .wait_for_stop_or_terminate(pre_epoch, Duration::from_secs(2))
                     .await?;
             } else {
-                client
-                    .with_runtime(|_| {})
-                    .await;
+                client.with_runtime(|_| {}).await;
                 let current = client.with_runtime(|rt| rt.status).await;
                 if matches!(
                     current,
@@ -651,7 +658,9 @@ impl DapSessionManager {
 
         let desired = {
             let mut list = sess.instruction_breakpoints.lock().await;
-            list.retain(|b| !(b.instruction_reference == instruction_reference && b.offset == offset));
+            list.retain(|b| {
+                !(b.instruction_reference == instruction_reference && b.offset == offset)
+            });
             list.push(DapInstructionBreakpointRecord {
                 id: None,
                 verified: false,
@@ -841,10 +850,11 @@ impl DapSessionManager {
         let sess = self.resolve_session(caller, dap_session_id).await?;
         let tid = match thread_id {
             Some(t) => t,
-            None => sess
-                .client
-                .with_runtime(|rt| rt.thread_id.unwrap_or(1))
-                .await,
+            None => {
+                sess.client
+                    .with_runtime(|rt| rt.thread_id.unwrap_or(1))
+                    .await
+            }
         };
         let body = sess
             .client
@@ -1059,7 +1069,12 @@ impl DapSessionManager {
         let sess = self.resolve_session(caller, dap_session_id).await?;
         let (text, truncated) = sess
             .client
-            .with_runtime(|rt| (rt.output_ring.snapshot_text(), rt.output_ring.is_truncated()))
+            .with_runtime(|rt| {
+                (
+                    rt.output_ring.snapshot_text(),
+                    rt.output_ring.is_truncated(),
+                )
+            })
             .await;
         Ok((sess.summary().await, text, truncated))
     }

@@ -53,7 +53,9 @@ pub enum DapError {
     SessionNotFound(String),
 
     /// DAP `Content-Length` frame exceeded `max_frame_bytes` (checked pre-allocation).
-    #[error("DAP frame Content-Length ({content_length} bytes) exceeds max_frame_bytes ({max_frame_bytes} bytes)")]
+    #[error(
+        "DAP frame Content-Length ({content_length} bytes) exceeds max_frame_bytes ({max_frame_bytes} bytes)"
+    )]
     FrameTooLarge {
         content_length: u64,
         max_frame_bytes: usize,

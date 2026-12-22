@@ -22,37 +22,36 @@ pub mod session;
 pub mod tool;
 pub mod types;
 
+use std::sync::Arc;
+
 pub use client::{
-    default_sanitized_dap_env, DapClient, DapClientConfig, LiveDapRuntimeState,
-    DEFAULT_DAP_REQUEST_TIMEOUT,
+    DEFAULT_DAP_REQUEST_TIMEOUT, DapClient, DapClientConfig, LiveDapRuntimeState,
+    default_sanitized_dap_env,
 };
 pub use error::DapError;
 pub use framing::{
-    encode_dap_frame, parse_content_length, read_dap_frame, write_dap_frame, DapWireMessage,
-    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES,
+    DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, DapWireMessage, encode_dap_frame,
+    parse_content_length, read_dap_frame, write_dap_frame,
 };
+use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
 pub use oms_sdk::Tool as ToolExecutor;
+use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
+use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use policy::{
-    authorize_debug_action_from_specs, authorize_debug_action_with_kernel, classify_debug_action,
-    is_readonly_action_name, DapAdapterPrincipal, DapWorkspaceRoot, DebugAction,
-    DebugActionClassification, DebugAuthorityTier, DAP_ADAPTER_PROGRAM_HANDLE,
-    DEBUG_CONTROL_HANDLE, DEBUG_READONLY_ACTIONS, WORKSPACE_ROOT_HANDLE,
+    DAP_ADAPTER_PROGRAM_HANDLE, DEBUG_CONTROL_HANDLE, DEBUG_READONLY_ACTIONS, DapAdapterPrincipal,
+    DapWorkspaceRoot, DebugAction, DebugActionClassification, DebugAuthorityTier,
+    WORKSPACE_ROOT_HANDLE, authorize_debug_action_from_specs, authorize_debug_action_with_kernel,
+    classify_debug_action, is_readonly_action_name,
 };
 pub use session::{DapAttachRequest, DapExecutionMode, DapLaunchRequest, DapSessionManager};
-pub use tool::{DapTool, DapToolConfig, DAP_TOOL_ID};
+pub use tool::{DAP_TOOL_ID, DapTool, DapToolConfig};
 pub use types::{
-    BoundedOutputRing, DapBreakpointRecord, DapBufferedEvent, DapCapabilities, DapContinueOutcome,
-    DapDisassembledInstruction, DapEvaluateContext, DapEvaluateResponse,
-    DapInstructionBreakpointRecord, DapModule, DapReadMemoryResponse, DapScope, DapSessionStatus,
-    DapSessionSummary, DapSource, DapSourceBreakpoint, DapStackFrame, DapThread, DapVariable,
-    DEFAULT_MAX_BUFFERED_EVENTS, DEFAULT_MAX_OUTPUT_BYTES,
+    BoundedOutputRing, DEFAULT_MAX_BUFFERED_EVENTS, DEFAULT_MAX_OUTPUT_BYTES, DapBreakpointRecord,
+    DapBufferedEvent, DapCapabilities, DapContinueOutcome, DapDisassembledInstruction,
+    DapEvaluateContext, DapEvaluateResponse, DapInstructionBreakpointRecord, DapModule,
+    DapReadMemoryResponse, DapScope, DapSessionStatus, DapSessionSummary, DapSource,
+    DapSourceBreakpoint, DapStackFrame, DapThread, DapVariable,
 };
-
-use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
-use oms_sdk::{default_handshake_info, RpcToolServer, SdkError};
-use oms_wire::proto::HandshakeInfo;
-use oms_wire::WireLimits;
-use std::sync::Arc;
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
 pub const MODULE_ID: &str = "oms/tool-dap";

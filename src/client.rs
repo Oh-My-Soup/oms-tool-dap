@@ -3,28 +3,38 @@
 //! `output`, `terminated`, `breakpoint`), bounded output ring buffer, and process-group
 //! subprocess cleanup on `disconnect` / `Drop`.
 
-use crate::error::DapError;
-use crate::framing::{
-    read_dap_frame, write_dap_frame, DapWireMessage, DEFAULT_MAX_FRAME_BYTES,
-    DEFAULT_MAX_HEADER_BYTES,
+use std::{
+    collections::{HashMap, VecDeque},
+    ffi::OsStr,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
-use crate::policy::DapAdapterPrincipal;
-use crate::types::{
-    BoundedOutputRing, DapBufferedEvent, DapCapabilities, DapSessionStatus,
-    DEFAULT_MAX_BUFFERED_EVENTS, DEFAULT_MAX_OUTPUT_BYTES,
+
+use oms_confinement::{ConfinedChild, ConfinementPolicy, spawn_confined};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, BufReader},
+    sync::{Mutex, Notify, oneshot},
 };
-use oms_confinement::{spawn_confined, ConfinedChild, ConfinementPolicy};
-use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
-use std::ffi::OsStr;
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{oneshot, Mutex, Notify};
+
+use crate::{
+    error::DapError,
+    framing::{
+        DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_HEADER_BYTES, DapWireMessage, read_dap_frame,
+        write_dap_frame,
+    },
+    policy::DapAdapterPrincipal,
+    types::{
+        BoundedOutputRing, DEFAULT_MAX_BUFFERED_EVENTS, DEFAULT_MAX_OUTPUT_BYTES, DapBufferedEvent,
+        DapCapabilities, DapSessionStatus,
+    },
+};
 
 /// Default per-request DAP command timeout (15 seconds).
 pub const DEFAULT_DAP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -32,10 +42,7 @@ pub const DEFAULT_DAP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Sanitized non-interactive environment allowlist passed to spawned debug adapters.
 pub fn default_sanitized_dap_env(workspace_dir: &Path) -> Vec<(String, String)> {
     vec![
-        (
-            "PATH".to_owned(),
-            "/usr/local/bin:/usr/bin:/bin".to_owned(),
-        ),
+        ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
         (
             "HOME".to_owned(),
             workspace_dir.to_string_lossy().into_owned(),
@@ -434,7 +441,14 @@ impl DapClient {
     }
 
     pub async fn buffered_events(&self) -> Vec<DapBufferedEvent> {
-        self.shared.runtime.lock().await.events.iter().cloned().collect()
+        self.shared
+            .runtime
+            .lock()
+            .await
+            .events
+            .iter()
+            .cloned()
+            .collect()
     }
 
     fn check_active(&self) -> Result<(), DapError> {
@@ -614,10 +628,9 @@ impl DapClient {
         match &self.process {
             SupervisedAdapterProcess::Confined(slot) => {
                 if let Some(mut child) = slot.lock().await.take() {
-                    child
-                        .kill_tree()
-                        .await
-                        .map_err(|e| DapError::Io(format!("ConfinedChild::kill_tree failed: {e}")))?;
+                    child.kill_tree().await.map_err(|e| {
+                        DapError::Io(format!("ConfinedChild::kill_tree failed: {e}"))
+                    })?;
                 }
             }
             SupervisedAdapterProcess::CleanEnv { child, pgid } => {
@@ -712,7 +725,8 @@ async fn run_dap_reader_loop<R>(
                     } else {
                         Err(DapError::AdapterCommandFailed {
                             command,
-                            message: message.unwrap_or_else(|| "adapter returned success=false".to_owned()),
+                            message: message
+                                .unwrap_or_else(|| "adapter returned success=false".to_owned()),
                         })
                     };
                     let _ = tx.send(outcome);

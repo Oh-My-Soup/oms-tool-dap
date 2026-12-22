@@ -2,10 +2,11 @@
 //! (`seq`, `type: "request" | "response" | "event"`, `command`, `event`) with pre-allocation
 //! frame size enforcement.
 
-use crate::error::DapError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::error::DapError;
 
 /// Default maximum DAP header block bytes before `\r\n\r\n` (16 KiB).
 pub const DEFAULT_MAX_HEADER_BYTES: usize = 16 * 1024;

@@ -7,9 +7,12 @@
 
 #![forbid(unsafe_code)]
 
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::{
+    collections::BTreeMap,
+    io::{self, BufRead, BufReader, Write},
+};
+
+use serde_json::{Value, json};
 
 struct MockAdapterState {
     next_seq: u64,
@@ -113,7 +116,11 @@ fn send_event<W: Write>(
     write_frame(out, &msg)
 }
 
-fn handle_request<W: Write>(state: &mut MockAdapterState, msg: Value, out: &mut W) -> io::Result<()> {
+fn handle_request<W: Write>(
+    state: &mut MockAdapterState,
+    msg: Value,
+    out: &mut W,
+) -> io::Result<()> {
     if msg.get("type").and_then(Value::as_str) != Some("request") {
         return Ok(());
     }

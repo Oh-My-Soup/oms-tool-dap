@@ -1,9 +1,10 @@
 //! DAP domain DTOs, session summaries, and bounded output/event ring buffers
 //! (faithful to upstream `oh-my-soup/packages/coding-agent/src/dap/types.ts` & `session.ts`).
 
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::VecDeque;
 
 /// Default bounded output ring buffer capacity per DAP session (128 KiB, matching upstream).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 128 * 1024;

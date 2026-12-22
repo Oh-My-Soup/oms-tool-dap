@@ -33,5 +33,7 @@ cap = "delegate"
 max_depth = 1
 delegatable = [
     { cap = "fs_read", root_handle = "workspace-root" },
-    { cap = "process_spawn", allowed_program_handles = ["dap-adapter"], allow_network = false }
+    { cap = "process_spawn", allowed_program_handles = [
+        "dap-adapter",
+    ], allow_network = false },
 ]
