@@ -404,6 +404,9 @@ fn handle_request<W: Write>(
 
         "pause" => {
             send_response(state, out, request_seq, "pause", None)?;
+            if has_flag("--ignore-pause") {
+                return Ok(());
+            }
             send_event(
                 state,
                 out,
@@ -694,6 +697,7 @@ fn handle_request<W: Write>(
 const TOP_FRAME_ID: u64 = 7;
 
 /// - `--answer-launch-late`: answer `launch` only after `configurationDone`, as debugpy does.
+/// - `--ignore-pause`: take `pause` without stopping the program.
 /// - `--ignore-disconnect`: never answer `disconnect`.
 fn has_flag(flag: &str) -> bool {
     std::env::args().any(|arg| arg == flag)

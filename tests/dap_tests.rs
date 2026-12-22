@@ -1786,6 +1786,32 @@ async fn an_adapter_may_answer_the_launch_after_the_configuration() {
 }
 
 #[tokio::test]
+async fn a_pause_that_does_not_come_is_not_reported() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for (flags, expected) in [
+        (["--ignore-pause"].as_slice(), "did not pause"),
+        (&[], "Program paused."),
+    ] {
+        let tool = mock_tool(tmp.path(), flags);
+        run(
+            &tool,
+            serde_json::json!({ "action": "launch", "program": "app" }),
+        )
+        .await
+        .expect("launch");
+        // Without the flag the pause comes at once, so only the other call waits this long.
+        let paused = run(
+            &tool,
+            serde_json::json!({ "action": "pause", "timeout_ms": 500 }),
+        )
+        .await
+        .expect("pause");
+        assert!(text_of(&paused).contains(expected), "{}", text_of(&paused));
+        tool.shutdown_all().await;
+    }
+}
+
+#[tokio::test]
 async fn a_refused_breakpoint_is_not_sent_again() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = mock_tool(tmp.path(), &[]);

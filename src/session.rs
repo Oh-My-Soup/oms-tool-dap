@@ -803,6 +803,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_resume_leaves_the_program_stopped() {
+        let mgr = manager();
+        let mut adapter = stopped_session(&mgr).await;
+        let (resumed, _) = tokio::join!(
+            mgr.continue_exec(CALLER, None, Some(9), Duration::ZERO),
+            adapter.answer("continue", Err("no thread 9")),
+        );
+        assert!(
+            matches!(&resumed, Err(DapError::AdapterCommandFailed { .. })),
+            "{resumed:?}"
+        );
+        let listed = mgr.list_sessions(CALLER).await;
+        assert_eq!(listed[0].status, DapSessionStatus::Stopped);
+        assert_eq!(listed[0].stop_reason.as_deref(), Some("breakpoint"));
+    }
+
+    #[tokio::test]
+    async fn a_running_program_has_no_stop_reason() {
+        let mgr = manager();
+        let mut adapter = stopped_session(&mgr).await;
+        let (resumed, _) = tokio::join!(
+            mgr.continue_exec(CALLER, None, None, Duration::ZERO),
+            adapter.answer("continue", Ok(json!({}))),
+        );
+        let resumed = resumed.expect("continue");
+        assert!(resumed.timed_out);
+        assert_eq!(resumed.state, DapSessionStatus::Running);
+        assert_eq!(resumed.snapshot.stop_reason, None);
+    }
+
+    #[tokio::test]
     async fn an_answer_that_cannot_be_read_is_not_an_empty_list() {
         let mgr = manager();
         let mut adapter = stopped_session(&mgr).await;

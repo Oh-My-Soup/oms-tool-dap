@@ -16,7 +16,7 @@ use crate::{
     error::DapError,
     policy::{DapAdapterPrincipal, DebugAction, DebugActionClassification},
     session::{AdapterRuntime, DapAttachRequest, DapLaunchRequest, DapSessionManager},
-    types::DapEvaluateContext,
+    types::{DapEvaluateContext, DapSessionStatus},
 };
 
 impl DapTool {
@@ -269,7 +269,14 @@ impl DapTool {
                     .pause(caller, dap_sid, input.thread_id, wait_timeout)
                     .await?;
                 let mut lines = format_summary_lines(&snapshot);
-                lines.push("Program paused.".to_owned());
+                lines.push(
+                    match snapshot.status {
+                        DapSessionStatus::Stopped => "Program paused.",
+                        DapSessionStatus::Terminated => "Program terminated.",
+                        _ => "The program did not pause before the timeout.",
+                    }
+                    .to_owned(),
+                );
                 Ok(build_dap_output(
                     &lines.join("\n"),
                     &classification,

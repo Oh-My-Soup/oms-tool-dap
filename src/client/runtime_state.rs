@@ -27,6 +27,16 @@ pub struct LiveDapRuntimeState {
     event_bytes: usize,
 }
 
+/// Where and why the program stopped.
+#[derive(Debug)]
+pub(crate) struct StopState {
+    status: DapSessionStatus,
+    stop_epoch: u64,
+    reason: Option<String>,
+    description: Option<String>,
+    hit_breakpoint_ids: Vec<u64>,
+}
+
 impl LiveDapRuntimeState {
     pub(super) fn new(max_output_bytes: usize, max_buffered_events: usize) -> Self {
         Self {
@@ -76,10 +86,7 @@ impl LiveDapRuntimeState {
                 }
             }
             "continued" => {
-                self.status = DapSessionStatus::Running;
-                self.stop_reason = None;
-                self.stop_description = None;
-                self.hit_breakpoint_ids.clear();
+                self.mark_running();
             }
             "output" => {
                 if let Some(text) = body
@@ -128,6 +135,34 @@ impl LiveDapRuntimeState {
         }
         self.event_bytes = self.event_bytes.saturating_add(size);
         self.events.push_back(event);
+    }
+
+    /// The program runs, so the last stop no longer describes it. Adapters need not send a
+    /// `continued` event after a request to resume.
+    pub(crate) fn mark_running(&mut self) -> StopState {
+        let stop = StopState {
+            status: self.status,
+            stop_epoch: self.stop_epoch,
+            reason: self.stop_reason.take(),
+            description: self.stop_description.take(),
+            hit_breakpoint_ids: std::mem::take(&mut self.hit_breakpoint_ids),
+        };
+        if self.status != DapSessionStatus::Terminated {
+            self.status = DapSessionStatus::Running;
+        }
+        stop
+    }
+
+    /// Take [`Self::mark_running`] back, because the adapter refused to resume. An event that came
+    /// in the meantime counts more.
+    pub(crate) fn restore_stop(&mut self, stop: StopState) {
+        if self.status != DapSessionStatus::Running || self.stop_epoch != stop.stop_epoch {
+            return;
+        }
+        self.status = stop.status;
+        self.stop_reason = stop.reason;
+        self.stop_description = stop.description;
+        self.hit_breakpoint_ids = stop.hit_breakpoint_ids;
     }
 }
 
