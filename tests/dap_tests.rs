@@ -1811,6 +1811,38 @@ async fn a_pause_that_does_not_come_is_not_reported() {
 }
 
 #[tokio::test]
+async fn a_cancelled_wait_ends_and_keeps_the_session() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = mock_tool(tmp.path(), &["--ignore-pause"]);
+    run(
+        &tool,
+        serde_json::json!({ "action": "launch", "program": "app" }),
+    )
+    .await
+    .expect("launch");
+
+    let (cancel, signal) = CancelSignal::channel();
+    let mut ctx = make_ctx(2);
+    ctx.cancel = signal;
+    let args = serde_json::json!({ "action": "pause", "timeout_ms": 600_000 });
+    let pause = tool.execute(make_invocation(SessionId::new(1), 2, args, Vec::new()), ctx);
+    let both = async {
+        tokio::join!(pause, async {
+            cancel.send(true).expect("the call listens");
+        })
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(20), both)
+        .await
+        .expect("the call must not wait for the program");
+    assert!(matches!(&result, Err(SdkError::Cancelled(_))), "{result:?}");
+
+    run(&tool, serde_json::json!({ "action": "threads" }))
+        .await
+        .expect("the session goes on");
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn a_refused_breakpoint_is_not_sent_again() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let tool = mock_tool(tmp.path(), &[]);

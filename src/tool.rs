@@ -595,14 +595,30 @@ impl Tool for DapTool {
             )
             .await?;
 
-        self.run_action(
+        // These wait only for answers, each with the request timeout. If one was dropped halfway, the
+        // adapter would be killed before it could let go of the debugged program.
+        let changes_session = matches!(
+            input.action,
+            DebugAction::Launch
+                | DebugAction::Attach
+                | DebugAction::Disconnect
+                | DebugAction::Terminate
+        );
+        let mut cancel = ctx.cancel.clone();
+        let action = self.run_action(
             &mgr,
             caller,
             dap_sid.as_deref(),
             input,
             classification,
             principal_opt,
-        )
-        .await
+        );
+        tokio::select! {
+            biased;
+            () = cancel.cancelled(), if !changes_session => Err(SdkError::Cancelled(
+                "debug action cancelled while it was running; the program may go on".to_owned(),
+            )),
+            result = action => result,
+        }
     }
 }
