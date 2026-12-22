@@ -566,6 +566,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn many_requests_at_once_do_not_end_the_connection() {
+        let (mut adapter, client) = connect(64 * 1024);
+        for seq in 1..=200 {
+            adapter
+                .send(&DapWireMessage::Request {
+                    seq,
+                    command: "runInTerminal".to_owned(),
+                    arguments: None,
+                })
+                .await;
+        }
+        adapter
+            .send_event("stopped", json!({ "reason": "entry" }))
+            .await;
+        assert_eq!(
+            client.wait_for_stop_or_terminate(0, DEADLINE).await,
+            (DapSessionStatus::Stopped, false)
+        );
+    }
+
+    #[tokio::test]
     async fn disconnecting_wakes_up_everybody_who_waits() {
         let (_adapter, client) = connect(4096);
         let everybody = async {

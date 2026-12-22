@@ -22,9 +22,13 @@ use crate::{
     types::DapSessionStatus,
 };
 
-/// Answers to requests of the adapter that may wait to be sent. An adapter that has more of them
-/// open does not read its input.
+/// Answers to requests of the adapter that may wait to be sent. While there are more, nothing is
+/// read from the adapter.
 const MAX_QUEUED_REPLIES: usize = 64;
+
+/// How long the adapter may take to read an answer when [`MAX_QUEUED_REPLIES`] are waiting. After
+/// that it counts as one that does not read its input. Many requests at once are no fault.
+const FULL_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
 
@@ -270,7 +274,8 @@ impl Connection {
                         ),
                         body: None,
                     };
-                    if let Err(mpsc::error::TrySendError::Full(_)) = replies.try_send(denial) {
+                    let queued = replies.send_timeout(denial, FULL_QUEUE_TIMEOUT).await;
+                    if queued.is_err() {
                         return ConnectionFault::Framing(format!(
                             "the adapter sent more than {MAX_QUEUED_REPLIES} requests without reading the answers"
                         ));
