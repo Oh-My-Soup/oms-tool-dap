@@ -93,11 +93,41 @@ const ADAPTER_STDIO: StdioConfig = StdioConfig::Custom {
 
 /// The adapter process. The principal shares the slot to kill it on revocation. Dropping a child
 /// kills its process tree.
+#[derive(Clone)]
 enum SupervisedAdapterProcess {
     Confined(ChildSlot),
     CleanEnv(TreeSlot),
     #[cfg(test)]
     FailingKill,
+}
+
+impl SupervisedAdapterProcess {
+    /// The lock of the slot is held until the adapter is gone, so that a revocation at the same time
+    /// does not report the end too early. If the kill fails, the child stays in the slot, and a
+    /// revocation or the drop of the client tries again.
+    async fn kill(&self) -> Result<(), DapError> {
+        match self {
+            Self::Confined(slot) => {
+                let mut guard = slot.lock().await;
+                if let Some(child) = guard.as_mut() {
+                    child.kill_tree().await.map_err(kill_error)?;
+                    *guard = None;
+                }
+            }
+            Self::CleanEnv(slot) => {
+                let mut guard = slot.lock().await;
+                if let Some(tree) = guard.as_mut() {
+                    tree.kill().await.map_err(kill_error)?;
+                    *guard = None;
+                }
+            }
+            #[cfg(test)]
+            Self::FailingKill => {
+                return Err(DapError::Io("injected kill failure".to_owned()));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Async `Content-Length` DAP wire multiplexer driving one debug adapter subprocess.
@@ -110,7 +140,7 @@ pub struct DapClient {
     disposed: AtomicBool,
     pid: Option<u32>,
     process: SupervisedAdapterProcess,
-    /// Runs [`Connection::run`].
+    /// Runs [`Connection::run`], and kills the adapter after that.
     connection_task: AbortHandle,
 }
 
@@ -231,14 +261,23 @@ impl DapClient {
         let runtime = LiveDapRuntimeState::new(config.max_output_bytes, config.max_buffered_events);
         let (connection, requests) = Connection::new(config.max_frame_bytes, runtime);
         let connection = Arc::new(connection);
-        let running = Arc::clone(&connection).run(
-            reader,
-            config.max_header_bytes,
-            writer,
-            requests,
-            config.request_timeout,
-        );
-        let connection_task = tokio::spawn(running).abort_handle();
+        let running = Arc::clone(&connection);
+        let adapter = process.clone();
+        let max_header_bytes = config.max_header_bytes;
+        let reply_timeout = config.request_timeout;
+        let connection_task = tokio::spawn(async move {
+            let fault = running
+                .run(reader, max_header_bytes, writer, requests, reply_timeout)
+                .await;
+            // Nobody can ask the adapter to end any more. On Windows, a write that ran out of time
+            // also goes on until the adapter is gone.
+            let fault = adapter.kill().await.map_or_else(
+                |error| ConnectionFault::Closed(error.to_string()),
+                |()| fault,
+            );
+            running.end(fault).await;
+        })
+        .abort_handle();
 
         Self {
             adapter_name,
@@ -395,31 +434,40 @@ impl DapClient {
             })
     }
 
-    /// Wait until `stop_epoch > after_epoch` (i.e. a new `stopped` or `terminated` event arrives)
-    /// OR the session is already `Terminated`, bounded by `timeout`.
+    /// Wait until a new `stopped` event arrives (`stop_epoch > after_epoch`), or the program has
+    /// terminated, bounded by `timeout`.
     ///
     /// Returns `(status, timed_out)`.
+    ///
+    /// # Errors
+    ///
+    /// [`DapError::ConnectionLost`] if the connection ended before the adapter said either.
     pub async fn wait_for_stop_or_terminate(
         &self,
         after_epoch: u64,
         timeout: Duration,
-    ) -> (DapSessionStatus, bool) {
+    ) -> Result<(DapSessionStatus, bool), DapError> {
         let ended = async {
             loop {
                 let changed = self.connection.changed.notified();
-                let (status, epoch) = self
-                    .with_runtime(|runtime| (runtime.status, runtime.stop_epoch))
+                let (status, epoch, terminated_seen) = self
+                    .with_runtime(|rt| (rt.status, rt.stop_epoch, rt.terminated_seen))
                     .await;
-                let has_stopped = status == DapSessionStatus::Stopped && epoch > after_epoch;
-                if has_stopped || status == DapSessionStatus::Terminated {
-                    return status;
+                if status == DapSessionStatus::Terminated && terminated_seen {
+                    return Ok(status);
+                }
+                if let Err(error) = self.connection.check_open() {
+                    return Err(DapError::ConnectionLost(error.to_string()));
+                }
+                if status == DapSessionStatus::Stopped && epoch > after_epoch {
+                    return Ok(status);
                 }
                 changed.await;
             }
         };
         match tokio::time::timeout(timeout, ended).await {
-            Ok(status) => (status, false),
-            Err(_elapsed) => (self.with_runtime(|runtime| runtime.status).await, true),
+            Ok(ended) => ended.map(|status| (status, false)),
+            Err(_elapsed) => Ok((self.with_runtime(|runtime| runtime.status).await, true)),
         }
     }
 
@@ -450,40 +498,13 @@ impl DapClient {
 
         // This also closes the input of the adapter.
         self.connection_task.abort();
-        let killed = self.kill_adapter().await;
+        let killed = self.process.kill().await;
         self.connection
             .end(ConnectionFault::Closed(
                 "the debug session was disconnected".to_owned(),
             ))
             .await;
         killed
-    }
-
-    /// The lock of the slot is held until the adapter is gone, so that a revocation at the same time
-    /// does not report the end too early. If the kill fails, the child stays in the slot, and a
-    /// revocation or the drop of this client tries again.
-    async fn kill_adapter(&self) -> Result<(), DapError> {
-        match &self.process {
-            SupervisedAdapterProcess::Confined(slot) => {
-                let mut guard = slot.lock().await;
-                if let Some(child) = guard.as_mut() {
-                    child.kill_tree().await.map_err(kill_error)?;
-                    *guard = None;
-                }
-            }
-            SupervisedAdapterProcess::CleanEnv(slot) => {
-                let mut guard = slot.lock().await;
-                if let Some(tree) = guard.as_mut() {
-                    tree.kill().await.map_err(kill_error)?;
-                    *guard = None;
-                }
-            }
-            #[cfg(test)]
-            SupervisedAdapterProcess::FailingKill => {
-                return Err(DapError::Io("injected kill failure".to_owned()));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -550,6 +571,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cancelled_request_that_was_not_started_is_not_sent() {
+        let (mut adapter, client) = connect(16);
+        tokio::select! {
+            answer = client.send_request("pause", None, None) => {
+                panic!("the request does not fit in the pipe: {answer:?}")
+            }
+            () = adapter.wait_for_input() => {}
+        }
+        timeout(Duration::ZERO, client.send_request("continue", None, None))
+            .await
+            .expect_err("the pipe is still full");
+
+        let next = client.send_request("threads", None, None);
+        let (answer, _) = tokio::join!(next, async {
+            let (_, started, _) = adapter.next_request().await.expect("a complete request");
+            assert_eq!(started, "pause");
+            adapter.answer("threads", Ok(json!({}))).await
+        });
+        answer.expect("the session goes on");
+    }
+
+    #[tokio::test]
     async fn nothing_is_sent_after_a_request_that_the_adapter_does_not_read() {
         let (mut adapter, client) = connect_impatiently();
         timeout(DEADLINE, async {
@@ -572,9 +615,10 @@ mod tests {
 
     /// Without a call that notices it.
     async fn assert_connection_ends(client: &DapClient) {
-        assert_eq!(
-            client.wait_for_stop_or_terminate(0, DEADLINE).await,
-            (DapSessionStatus::Terminated, false)
+        let ended = client.wait_for_stop_or_terminate(0, DEADLINE).await;
+        assert!(
+            matches!(&ended, Err(DapError::ConnectionLost(_))),
+            "{ended:?}"
         );
         let error = client.send_request("threads", None, None).await;
         assert!(
@@ -624,10 +668,7 @@ mod tests {
             .send_event("stopped", json!({ "reason": "entry" }))
             .await;
 
-        assert_eq!(
-            client.wait_for_stop_or_terminate(0, DEADLINE).await,
-            (DapSessionStatus::Stopped, false)
-        );
+        assert_stops(&client).await;
         timeout(DEADLINE, client.disconnect_and_kill(true))
             .await
             .expect("the end must not wait for the adapter")
@@ -649,8 +690,13 @@ mod tests {
         adapter
             .send_event("stopped", json!({ "reason": "entry" }))
             .await;
+        assert_stops(&client).await;
+    }
+
+    async fn assert_stops(client: &DapClient) {
+        let stop = client.wait_for_stop_or_terminate(0, DEADLINE).await;
         assert_eq!(
-            client.wait_for_stop_or_terminate(0, DEADLINE).await,
+            stop.expect("the connection is open"),
             (DapSessionStatus::Stopped, false)
         );
     }
@@ -672,7 +718,10 @@ mod tests {
             matches!(&answer, Err(DapError::ConnectionLost(_))),
             "{answer:?}"
         );
-        assert_eq!(ended, (DapSessionStatus::Terminated, false));
+        assert!(
+            matches!(&ended, Err(DapError::ConnectionLost(_))),
+            "{ended:?}"
+        );
         disconnected.expect("disconnect");
     }
 }

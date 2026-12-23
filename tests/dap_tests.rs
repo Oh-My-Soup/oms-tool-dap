@@ -26,7 +26,7 @@ use oms_sdk::{
     ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_dap::{
-    DAP_TOOL_ID, DEBUG_READONLY_ACTIONS, DapAdapterPrincipal, DapClientConfig, DapError,
+    DAP_TOOL_ID, DEBUG_READONLY_ACTIONS, DapAdapterPrincipal, DapClient, DapClientConfig, DapError,
     DapEvaluateContext, DapExecutionMode, DapLaunchRequest, DapSessionManager, DapSessionStatus,
     DapTool, DapToolConfig, DebugAction, DebugAdapter, MODULE_ID,
     authorize_debug_action_with_kernel, classify_debug_action, is_readonly_action_name,
@@ -1839,6 +1839,158 @@ async fn a_cancelled_wait_ends_and_keeps_the_session() {
     run(&tool, serde_json::json!({ "action": "threads" }))
         .await
         .expect("the session goes on");
+    tool.shutdown_all().await;
+}
+
+/// Longer than any step here takes.
+const DEADLINE: Duration = Duration::from_secs(20);
+
+#[tokio::test]
+async fn a_lost_connection_is_an_error_and_ends_the_adapter() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").unwrap();
+    let session = SessionId::new(1);
+    let mgr = DapSessionManager::new(
+        tmp.path(),
+        DapClientConfig::for_workspace(tmp.path()),
+        DapExecutionMode::CleanEnvProcess,
+    )
+    .expect("manager");
+    mgr.launch(
+        session,
+        DapLaunchRequest {
+            dap_session_id: None,
+            adapter_name: "mock".to_owned(),
+            adapter_program: mock_dap_adapter_bin(),
+            adapter_args: vec!["--break-connection".to_owned()],
+            program: "app".to_owned(),
+            program_args: Vec::new(),
+            cwd: None,
+            stop_on_entry: true,
+            accepts_directory_program: false,
+            principal: None,
+            runtime: None,
+        },
+    )
+    .await
+    .expect("launch");
+    let pid = mgr
+        .adapter_pid(session, None)
+        .await
+        .expect("session")
+        .expect("pid");
+
+    let lost = mgr.continue_exec(session, None, None, DEADLINE).await;
+    assert!(
+        matches!(&lost, Err(DapError::ConnectionLost(_))),
+        "{lost:?}"
+    );
+    assert!(!process_is_running(pid), "the adapter must be gone");
+}
+
+#[tokio::test]
+async fn an_adapter_that_does_not_read_its_input_is_killed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut config = DapClientConfig::for_workspace(tmp.path());
+    config.request_timeout = Duration::from_millis(50);
+    let client = DapClient::spawn_clean_env(
+        "mock",
+        tmp.path(),
+        mock_dap_adapter_bin(),
+        ["--read-nothing"],
+        None,
+        config,
+    )
+    .await
+    .expect("spawn");
+    let pid = client.pid().expect("pid");
+
+    let more_than_a_pipe_holds = "x".repeat(1024 * 1024);
+    let arguments = serde_json::json!({ "expression": more_than_a_pipe_holds });
+    client
+        .send_request("evaluate", Some(arguments), None)
+        .await
+        .expect_err("nobody reads it");
+    let ended = client.wait_for_stop_or_terminate(0, DEADLINE).await;
+    assert!(
+        matches!(&ended, Err(DapError::ConnectionLost(_))),
+        "{ended:?}"
+    );
+    assert!(!process_is_running(pid), "the adapter must be gone");
+}
+
+/// Start a call and drop it while it waits, as the RPC server does when the host cancels it.
+async fn drop_halfway(tool: &DapTool, args: serde_json::Value) {
+    tokio::select! {
+        biased;
+        ended = run(tool, args) => panic!("the adapter has not answered yet: {ended:?}"),
+        () = std::future::ready(()) => {}
+    }
+}
+
+/// Wait until the listed debug sessions are as expected.
+async fn wait_for_sessions(tool: &DapTool, is_expected: impl Fn(&[serde_json::Value]) -> bool) {
+    let expected = async {
+        loop {
+            let listed = run(tool, serde_json::json!({ "action": "sessions" }))
+                .await
+                .expect("sessions");
+            let sessions = listed.details_json["sessions"].as_array().expect("a list");
+            if is_expected(sessions) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(DEADLINE, expected)
+        .await
+        .expect("the action must go on");
+}
+
+#[tokio::test]
+async fn actions_that_change_a_session_go_on_when_their_call_is_dropped() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = mock_tool(tmp.path(), &[]);
+    drop_halfway(
+        &tool,
+        serde_json::json!({ "action": "attach", "pid": 1234 }),
+    )
+    .await;
+    wait_for_sessions(&tool, |sessions| sessions.len() == 1).await;
+
+    let breakpoint = serde_json::json!({ "action": "set_breakpoint", "file": "app", "line": 3 });
+    drop_halfway(&tool, breakpoint).await;
+    wait_for_sessions(&tool, |sessions| sessions[0]["breakpointCount"] == 1).await;
+
+    drop_halfway(&tool, serde_json::json!({ "action": "disconnect" })).await;
+    wait_for_sessions(&tool, <[_]>::is_empty).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_change_of_a_breakpoint_is_recorded() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = mock_tool(tmp.path(), &[]);
+    run(&tool, launch_args("one")).await.expect("launch");
+    for (args, count) in [
+        (
+            serde_json::json!({ "action": "set_breakpoint", "file": "app", "line": 3 }),
+            1,
+        ),
+        (
+            serde_json::json!({ "action": "remove_breakpoint", "file": "app", "line": 3 }),
+            0,
+        ),
+    ] {
+        let (cancel, signal) = CancelSignal::channel();
+        let mut ctx = make_ctx(2);
+        ctx.cancel = signal;
+        let call = tool.execute(make_invocation(SessionId::new(1), 2, args, Vec::new()), ctx);
+        let (changed, ()) = tokio::join!(call, async {
+            cancel.send(true).expect("the call listens");
+        });
+        let changed = changed.expect("the adapter has changed it");
+        assert_eq!(changed.details_json["snapshot"]["breakpointCount"], count);
+    }
     tool.shutdown_all().await;
 }
 

@@ -53,7 +53,7 @@ struct AdapterAuthority {
 
 /// Slot 3 DAP debug tool (`oms_sdk::Tool`).
 pub struct DapTool {
-    config: DapToolConfig,
+    config: Arc<DapToolConfig>,
     /// `None` if the configured directory is not a valid root.
     root: Option<DapWorkspaceRoot>,
     manager: Mutex<Option<Arc<DapSessionManager>>>,
@@ -70,7 +70,7 @@ impl DapTool {
     fn with_manager(config: DapToolConfig, manager: Option<Arc<DapSessionManager>>) -> Self {
         Self {
             root: DapWorkspaceRoot::new(&config.workspace_dir).ok(),
-            config,
+            config: Arc::new(config),
             manager: Mutex::new(manager),
             authority: Mutex::default(),
         }
@@ -79,65 +79,6 @@ impl DapTool {
     /// Construct a [`DapTool`] sharing a pre-existing [`DapSessionManager`].
     pub fn with_session_manager(config: DapToolConfig, manager: Arc<DapSessionManager>) -> Self {
         Self::with_manager(config, Some(manager))
-    }
-
-    /// The adapter that a `launch` or `attach` names, or else the one for the language of its
-    /// program, or else one for all languages.
-    fn select_adapter(&self, input: &DapToolInput) -> Result<DebugAdapter, DapError> {
-        let adapters = &self.config.adapters;
-        let chosen = match input.adapter.as_deref() {
-            Some(name) => adapters
-                .iter()
-                .find(|adapter| adapter.name.eq_ignore_ascii_case(name)),
-            None => input
-                .program
-                .as_deref()
-                .and_then(|program| adapters.iter().find(|adapter| adapter.handles(program)))
-                .or_else(|| adapters.iter().find(|adapter| adapter.languages.is_empty())),
-        };
-        if let Some(adapter) = chosen {
-            return Ok(adapter.clone());
-        }
-        if let Some(program) = &self.config.adapter_program {
-            return Ok(DebugAdapter {
-                name: input
-                    .adapter
-                    .clone()
-                    .unwrap_or_else(|| self.config.default_adapter_name.clone()),
-                program: program.clone(),
-                args: self.config.adapter_args.clone(),
-                languages: Vec::new(),
-                execution_mode: self.config.execution_mode,
-                env: None,
-            });
-        }
-        match (adapters.as_slice(), &input.adapter) {
-            ([], _) => Err(DapError::InvalidArgument(
-                "no DAP adapter binary configured (`--adapter-bin`)".to_owned(),
-            )),
-            ([only], None) => Ok(only.clone()),
-            (_, Some(name)) => Err(DapError::InvalidArgument(format!(
-                "there is no debug adapter `{name}`, only {}",
-                self.adapter_names()
-            ))),
-            (_, None) => Err(DapError::InvalidArgument(format!(
-                "several debug adapters are configured: pass `adapter` ({})",
-                self.adapter_names()
-            ))),
-        }
-    }
-
-    /// The adapter for a `launch` or `attach`. A sandboxed one is refused on Windows before the user
-    /// is asked, because the sandbox there cannot give a program access to the workspace.
-    fn adapter_to_start(&self, input: &DapToolInput) -> Result<DebugAdapter, DapError> {
-        let adapter = self.select_adapter(input)?;
-        if cfg!(windows) && adapter.execution_mode == DapExecutionMode::OsConfined {
-            return Err(DapError::CapabilityDenied {
-                action: "spawn_dap_adapter".to_owned(),
-                reason: "Windows cannot run a debug adapter in a sandbox. Only the user can start this one without it, with `confined = false` for the adapter in the user config.toml, or with `--unconfined` for the standalone program".to_owned(),
-            });
-        }
-        Ok(adapter)
     }
 
     /// Whether a call can reach an adapter without a sandbox. If the session is not known yet, every
@@ -157,15 +98,6 @@ impl DapTool {
                     .iter()
                     .any(|adapter| is_unconfined(adapter.execution_mode))
         })
-    }
-
-    fn adapter_names(&self) -> String {
-        self.config
-            .adapters
-            .iter()
-            .map(|adapter| adapter.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
     }
 
     fn relative_path(&self, raw: &str) -> Result<RelativeResourcePath, DapError> {
@@ -297,6 +229,75 @@ impl DapTool {
     }
 }
 
+impl DapToolConfig {
+    /// The adapter that a `launch` or `attach` names, or else the one for the language of its
+    /// program, or else one for all languages.
+    fn select_adapter(&self, input: &DapToolInput) -> Result<DebugAdapter, DapError> {
+        let adapters = &self.adapters;
+        let chosen = match input.adapter.as_deref() {
+            Some(name) => adapters
+                .iter()
+                .find(|adapter| adapter.name.eq_ignore_ascii_case(name)),
+            None => input
+                .program
+                .as_deref()
+                .and_then(|program| adapters.iter().find(|adapter| adapter.handles(program)))
+                .or_else(|| adapters.iter().find(|adapter| adapter.languages.is_empty())),
+        };
+        if let Some(adapter) = chosen {
+            return Ok(adapter.clone());
+        }
+        if let Some(program) = &self.adapter_program {
+            return Ok(DebugAdapter {
+                name: input
+                    .adapter
+                    .clone()
+                    .unwrap_or_else(|| self.default_adapter_name.clone()),
+                program: program.clone(),
+                args: self.adapter_args.clone(),
+                languages: Vec::new(),
+                execution_mode: self.execution_mode,
+                env: None,
+            });
+        }
+        match (adapters.as_slice(), &input.adapter) {
+            ([], _) => Err(DapError::InvalidArgument(
+                "no DAP adapter binary configured (`--adapter-bin`)".to_owned(),
+            )),
+            ([only], None) => Ok(only.clone()),
+            (_, Some(name)) => Err(DapError::InvalidArgument(format!(
+                "there is no debug adapter `{name}`, only {}",
+                self.adapter_names()
+            ))),
+            (_, None) => Err(DapError::InvalidArgument(format!(
+                "several debug adapters are configured: pass `adapter` ({})",
+                self.adapter_names()
+            ))),
+        }
+    }
+
+    /// The adapter for a `launch` or `attach`. A sandboxed one is refused on Windows before the user
+    /// is asked, because the sandbox there cannot give a program access to the workspace.
+    fn adapter_to_start(&self, input: &DapToolInput) -> Result<DebugAdapter, DapError> {
+        let adapter = self.select_adapter(input)?;
+        if cfg!(windows) && adapter.execution_mode == DapExecutionMode::OsConfined {
+            return Err(DapError::CapabilityDenied {
+                action: "spawn_dap_adapter".to_owned(),
+                reason: "Windows cannot run a debug adapter in a sandbox. Only the user can start this one without it, with `confined = false` for the adapter in the user config.toml, or with `--unconfined` for the standalone program".to_owned(),
+            });
+        }
+        Ok(adapter)
+    }
+
+    fn adapter_names(&self) -> String {
+        self.adapters
+            .iter()
+            .map(|adapter| adapter.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// What code in an adapter without a sandbox can do.
 fn full_access_capabilities() -> [CapabilitySpec; 2] {
     [
@@ -356,7 +357,7 @@ impl Tool for DapTool {
         let mut description = "Debug workspace programs over the Debug Adapter Protocol (DAP). Read-only inspection actions (`sessions`, `threads`, `stack_trace`, `scopes`, `variables`, `disassemble`, `read_memory`, `loaded_sources`, `modules`, `output`, `evaluate(watch)`) run under `SchedulingClass::Read` / `ApprovalSeverity::Low`, while execution and mutating actions (`launch`, `attach` [Critical], `set_breakpoint`, `remove_breakpoint`, `set_instruction_breakpoint`, `continue`, `step_*`, `pause`, `evaluate(repl)`, `disconnect`, `terminate`) require `DebugControl` / `ProcessSpawn` authority.".to_owned();
         if !self.config.adapters.is_empty() {
             description.push_str(" Configured adapters: ");
-            description.push_str(&self.adapter_names());
+            description.push_str(&self.config.adapter_names());
             description.push('.');
         }
         let unconfined: Vec<&str> = self
@@ -509,7 +510,8 @@ impl Tool for DapTool {
         }
         let has_full_access = match input.action {
             DebugAction::Launch | DebugAction::Attach => {
-                self.adapter_to_start(&input)?.execution_mode == DapExecutionMode::CleanEnvProcess
+                let adapter = self.config.adapter_to_start(&input)?;
+                adapter.execution_mode == DapExecutionMode::CleanEnvProcess
             }
             action => {
                 action.can_run_code()
@@ -596,26 +598,41 @@ impl Tool for DapTool {
             .await?;
 
         // These wait only for answers, each with the request timeout. If one was dropped halfway, the
-        // adapter would be killed before it could let go of the debugged program.
+        // adapter would be killed before it could let go of the debugged program, or nobody would
+        // know which breakpoints it has.
         let changes_session = matches!(
             input.action,
             DebugAction::Launch
                 | DebugAction::Attach
+                | DebugAction::SetBreakpoint
+                | DebugAction::RemoveBreakpoint
+                | DebugAction::SetInstructionBreakpoint
                 | DebugAction::Disconnect
                 | DebugAction::Terminate
         );
+        let config = Arc::clone(&self.config);
+        let action = async move {
+            config
+                .run_action(
+                    &mgr,
+                    caller,
+                    dap_sid.as_deref(),
+                    input,
+                    classification,
+                    principal_opt,
+                )
+                .await
+        };
+        if changes_session {
+            // The RPC server drops this future when the host cancels the call. A task goes on.
+            return tokio::spawn(action).await.unwrap_or_else(|error| {
+                Err(SdkError::Internal(format!("debug action failed: {error}")))
+            });
+        }
         let mut cancel = ctx.cancel.clone();
-        let action = self.run_action(
-            &mgr,
-            caller,
-            dap_sid.as_deref(),
-            input,
-            classification,
-            principal_opt,
-        );
         tokio::select! {
             biased;
-            () = cancel.cancelled(), if !changes_session => Err(SdkError::Cancelled(
+            () = cancel.cancelled() => Err(SdkError::Cancelled(
                 "debug action cancelled while it was running; the program may go on".to_owned(),
             )),
             result = action => result,
