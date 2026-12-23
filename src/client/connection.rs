@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde_json::Value;
@@ -92,14 +92,14 @@ impl ConnectionFault {
     }
 }
 
-/// A request for the adapter. It is written to its end even if the call that sent it is cancelled,
-/// because the adapter would take the next request for the rest of it.
+/// A request for the adapter. Once started, it is written to its end even if the call that sent it is
+/// cancelled, because the adapter would take the next request for the rest of it.
 pub(super) struct Outgoing {
     frame: Vec<u8>,
-    queued_at: Instant,
     /// How long the adapter may take to read it.
     timeout: Duration,
-    /// Told when all of it was written. Dropped if the pipe is closed before that.
+    /// Told when all of it was written. Dropped if the pipe is closed before that. The other end is
+    /// gone if the call was cancelled or has timed out.
     written: oneshot::Sender<()>,
 }
 
@@ -115,8 +115,8 @@ async fn write_messages(
         tokio::select! {
             Some(frame) = replies.recv() => write_in_time(&mut pipe, &frame, reply_timeout).await?,
             Some(request) = requests.recv() => {
-                // Its call has reported the timeout, so the program must not go on much later.
-                if request.queued_at.elapsed() >= request.timeout {
+                // Nobody waits for it any more, so the program must not go on because of it.
+                if request.written.is_closed() {
                     continue;
                 }
                 write_in_time(&mut pipe, &request.frame, request.timeout).await?;
@@ -206,7 +206,6 @@ impl Connection {
         let (sender, written) = oneshot::channel();
         let outgoing = Outgoing {
             frame: encode_dap_frame(request, self.max_frame_bytes)?,
-            queued_at: Instant::now(),
             timeout,
             written: sender,
         };
@@ -259,15 +258,16 @@ impl Connection {
     }
 
     /// Exchange messages with the adapter until it closes its output, breaks the protocol, or does not
-    /// read its input in time.
+    /// read its input in time. Returns which of them it was, for [`Self::end`].
     pub(super) async fn run<R>(
-        self: Arc<Self>,
+        &self,
         reader: R,
         max_header_bytes: usize,
         writer: BoxAsyncWrite,
         requests: mpsc::Receiver<Outgoing>,
         reply_timeout: Duration,
-    ) where
+    ) -> ConnectionFault
+    where
         R: AsyncRead + Unpin,
     {
         let (replies, queued_replies) = mpsc::channel(MAX_QUEUED_REPLIES);
@@ -286,11 +286,10 @@ impl Connection {
             )
         };
         // The end of one side ends the other, which also closes the input of the adapter.
-        let fault = tokio::select! {
+        tokio::select! {
             fault = self.read_messages(reader, max_header_bytes, replies) => fault,
             fault = write => fault,
-        };
-        self.end(fault).await;
+        }
     }
 
     async fn read_messages<R>(
@@ -314,6 +313,11 @@ impl Connection {
                     body,
                     ..
                 })) => {
+                    if success {
+                        // Also if the call was cancelled, because the program runs all the same.
+                        let mut runtime = self.runtime.lock().await;
+                        runtime.ingest_success(&command, request_seq);
+                    }
                     let waiting = self.lock_pending().remove(&request_seq);
                     let Some(sender) = waiting else {
                         continue;
@@ -331,7 +335,10 @@ impl Connection {
                 }
 
                 Ok(Some(DapWireMessage::Event { seq, event, body })) => {
-                    self.runtime.lock().await.ingest_event(seq, event, body);
+                    let next_request = self.next_seq.load(Ordering::Relaxed);
+                    let mut runtime = self.runtime.lock().await;
+                    runtime.ingest_event(seq, event, body, next_request);
+                    drop(runtime);
                     self.changed.notify_waiters();
                 }
 
@@ -425,5 +432,32 @@ impl PendingAnswer {
 impl Drop for PendingAnswer {
     fn drop(&mut self) {
         self.connection.lock_pending().remove(&self.seq);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framing::DEFAULT_MAX_FRAME_BYTES;
+
+    #[tokio::test]
+    async fn a_request_that_somebody_waits_for_is_not_skipped() {
+        let runtime = LiveDapRuntimeState::new(64, 16);
+        let (connection, requests) = Connection::new(DEFAULT_MAX_FRAME_BYTES, runtime);
+        let (_replies, queued_replies) = mpsc::channel(1);
+        let pipe = Box::new(tokio::io::sink());
+        let request = DapWireMessage::Request {
+            seq: 1,
+            command: "threads".to_owned(),
+            arguments: None,
+        };
+        // Its time is over when the writer comes to it, but the call does not know that yet.
+        let timeout = Duration::ZERO;
+        tokio::select! {
+            sent = connection.send(&request, timeout) => sent.expect("the pipe is open"),
+            ended = write_messages(pipe, requests, queued_replies, timeout) => {
+                panic!("the writer ended: {ended:?}")
+            }
+        }
     }
 }

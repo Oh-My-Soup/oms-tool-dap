@@ -8,7 +8,7 @@ use oms_sdk::SdkError;
 use serde_json::json;
 
 use super::{
-    DapTool,
+    DapToolConfig,
     input::DapToolInput,
     render::{build_dap_output, format_continue_outcome, format_summary_lines},
 };
@@ -19,7 +19,7 @@ use crate::{
     types::{DapEvaluateContext, DapSessionStatus},
 };
 
-impl DapTool {
+impl DapToolConfig {
     /// Run a call that was authorized. `dap_sid` is the debug session that it may reach, and
     /// `principal_opt` the authority for an adapter that it starts.
     pub(super) async fn run_action(
@@ -31,9 +31,9 @@ impl DapTool {
         classification: DebugActionClassification,
         principal_opt: Option<Arc<DapAdapterPrincipal>>,
     ) -> Result<ToolOutput, SdkError> {
-        let wait_timeout = input.timeout_ms.map_or(self.config.request_timeout, |ms| {
-            Duration::from_millis(ms.max(1))
-        });
+        let wait_timeout = input
+            .timeout_ms
+            .map_or(self.request_timeout, |ms| Duration::from_millis(ms.max(1)));
 
         match input.action {
             DebugAction::Launch => {
@@ -54,7 +54,7 @@ impl DapTool {
                             program_args: input.args.unwrap_or_default(),
                             cwd: input.cwd,
                             stop_on_entry: input.stop_on_entry.unwrap_or(false),
-                            accepts_directory_program: self.config.accepts_directory_program,
+                            accepts_directory_program: self.accepts_directory_program,
                             principal: principal_opt,
                             runtime: Some(AdapterRuntime {
                                 execution_mode: adapter.execution_mode,

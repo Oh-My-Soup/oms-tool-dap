@@ -70,34 +70,18 @@ impl DapSessionManager {
     ) -> Result<DapContinueOutcome, DapError> {
         let sess = self.resolve_session(caller, dap_session_id).await?;
         // Before the request, because the program can stop again before its answer is read.
-        let (tid, pre_epoch, last_stop) = sess
+        let (tid, pre_epoch) = sess
             .client
-            .update_runtime(|runtime| {
-                (
-                    thread_id.or(runtime.thread_id).unwrap_or(1),
-                    runtime.stop_epoch,
-                    runtime.mark_running(),
-                )
-            })
+            .with_runtime(|rt| (thread_id.or(rt.thread_id).unwrap_or(1), rt.stop_epoch))
             .await;
 
-        let resumed = sess
-            .client
+        sess.client
             .send_request(dap_command, Some(json!({ "threadId": tid })), None)
-            .await;
-        if let Err(error) = resumed {
-            if matches!(error, DapError::AdapterCommandFailed { .. }) {
-                sess.client
-                    .update_runtime(|runtime| runtime.restore_stop(last_stop))
-                    .await;
-            }
-            return Err(error);
-        }
-
+            .await?;
         let (state, timed_out) = sess
             .client
             .wait_for_stop_or_terminate(pre_epoch, wait_timeout)
-            .await;
+            .await?;
 
         Ok(DapContinueOutcome {
             snapshot: sess.summary().await,
@@ -125,7 +109,7 @@ impl DapSessionManager {
             .await?;
         sess.client
             .wait_for_stop_or_terminate(pre_epoch, wait_timeout)
-            .await;
+            .await?;
         Ok(sess.summary().await)
     }
 }

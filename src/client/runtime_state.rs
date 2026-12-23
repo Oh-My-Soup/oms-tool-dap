@@ -15,6 +15,8 @@ const MAX_EVENT_BYTES: usize = 1024 * 1024;
 pub struct LiveDapRuntimeState {
     pub status: DapSessionStatus,
     pub initialized_seen: bool,
+    /// Whether the adapter has said that the program ended. A lost connection only sets `status`.
+    pub terminated_seen: bool,
     pub thread_id: Option<u64>,
     pub stop_reason: Option<String>,
     pub stop_description: Option<String>,
@@ -25,16 +27,8 @@ pub struct LiveDapRuntimeState {
     pub events: VecDeque<DapBufferedEvent>,
     pub max_buffered_events: usize,
     event_bytes: usize,
-}
-
-/// Where and why the program stopped.
-#[derive(Debug)]
-pub(crate) struct StopState {
-    status: DapSessionStatus,
-    stop_epoch: u64,
-    reason: Option<String>,
-    description: Option<String>,
-    hit_breakpoint_ids: Vec<u64>,
+    /// The number of the first request that can be sent after the last stop.
+    first_request_after_stop: u64,
 }
 
 impl LiveDapRuntimeState {
@@ -42,6 +36,7 @@ impl LiveDapRuntimeState {
         Self {
             status: DapSessionStatus::Launching,
             initialized_seen: false,
+            terminated_seen: false,
             thread_id: None,
             stop_reason: None,
             stop_description: None,
@@ -52,10 +47,28 @@ impl LiveDapRuntimeState {
             events: VecDeque::with_capacity(max_buffered_events.min(64)),
             max_buffered_events: max_buffered_events.max(16),
             event_bytes: 0,
+            first_request_after_stop: 0,
         }
     }
 
-    pub(super) fn ingest_event(&mut self, seq: u64, event: String, body: Option<Value>) {
+    /// The adapter has carried out the request `command`. Adapters need not send a `continued` event
+    /// after one to resume.
+    pub(super) fn ingest_success(&mut self, command: &str, request_seq: u64) {
+        let resumes = matches!(command, "continue" | "next" | "stepIn" | "stepOut");
+        // A stop that came after the request counts more.
+        if resumes && request_seq >= self.first_request_after_stop {
+            self.mark_running();
+        }
+    }
+
+    /// `next_request` is the number that the next request to the adapter gets.
+    pub(super) fn ingest_event(
+        &mut self,
+        seq: u64,
+        event: String,
+        body: Option<Value>,
+        next_request: u64,
+    ) {
         match event.as_str() {
             "initialized" => {
                 self.initialized_seen = true;
@@ -66,6 +79,7 @@ impl LiveDapRuntimeState {
             "stopped" => {
                 self.status = DapSessionStatus::Stopped;
                 self.stop_epoch = self.stop_epoch.saturating_add(1);
+                self.first_request_after_stop = next_request;
                 if let Some(ref payload) = body {
                     self.stop_reason = payload
                         .get("reason")
@@ -107,6 +121,7 @@ impl LiveDapRuntimeState {
                 }
             }
             "terminated" => {
+                self.terminated_seen = true;
                 self.status = DapSessionStatus::Terminated;
                 self.stop_epoch = self.stop_epoch.saturating_add(1);
             }
@@ -137,32 +152,14 @@ impl LiveDapRuntimeState {
         self.events.push_back(event);
     }
 
-    /// The program runs, so the last stop no longer describes it. Adapters need not send a
-    /// `continued` event after a request to resume.
-    pub(crate) fn mark_running(&mut self) -> StopState {
-        let stop = StopState {
-            status: self.status,
-            stop_epoch: self.stop_epoch,
-            reason: self.stop_reason.take(),
-            description: self.stop_description.take(),
-            hit_breakpoint_ids: std::mem::take(&mut self.hit_breakpoint_ids),
-        };
+    /// The program runs, so the last stop no longer describes it.
+    fn mark_running(&mut self) {
+        self.stop_reason = None;
+        self.stop_description = None;
+        self.hit_breakpoint_ids.clear();
         if self.status != DapSessionStatus::Terminated {
             self.status = DapSessionStatus::Running;
         }
-        stop
-    }
-
-    /// Take [`Self::mark_running`] back, because the adapter refused to resume. An event that came
-    /// in the meantime counts more.
-    pub(crate) fn restore_stop(&mut self, stop: StopState) {
-        if self.status != DapSessionStatus::Running || self.stop_epoch != stop.stop_epoch {
-            return;
-        }
-        self.status = stop.status;
-        self.stop_reason = stop.reason;
-        self.stop_description = stop.description;
-        self.hit_breakpoint_ids = stop.hit_breakpoint_ids;
     }
 }
 
@@ -191,13 +188,13 @@ mod tests {
         let mut state = LiveDapRuntimeState::new(64, 256);
         let body = json!({ "output": "x".repeat(MAX_EVENT_BYTES / 4) });
         for seq in 1..=20 {
-            state.ingest_event(seq, "output".to_owned(), Some(body.clone()));
+            state.ingest_event(seq, "output".to_owned(), Some(body.clone()), 1);
         }
         let kept: Vec<u64> = state.events.iter().map(|event| event.seq).collect();
         assert_eq!(kept, [18, 19, 20]);
 
         let huge = json!({ "output": "x".repeat(2 * MAX_EVENT_BYTES) });
-        state.ingest_event(21, "output".to_owned(), Some(huge));
+        state.ingest_event(21, "output".to_owned(), Some(huge), 1);
         let last = state.events.back().expect("the event itself is kept");
         assert_eq!((last.seq, &last.body), (21, &None));
         assert_eq!(state.events.len(), 4);

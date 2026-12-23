@@ -543,7 +543,7 @@ impl DapSessionManager {
         tokio::try_join!(biased; started.wait(), configure)?;
 
         if let Some(timeout) = first_stop {
-            client.wait_for_stop_or_terminate(0, timeout).await;
+            client.wait_for_stop_or_terminate(0, timeout).await?;
         }
         client
             .update_runtime(|runtime| {
@@ -749,9 +749,12 @@ fn validate_attach_host(raw: &str) -> Result<(), DapError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::fake_adapter::FakeAdapter;
+    use crate::{client::fake_adapter::FakeAdapter, framing::DapWireMessage};
 
     const CALLER: SessionId = SessionId::new(1);
+
+    /// Longer than any step here takes.
+    const DEADLINE: Duration = Duration::from_secs(10);
 
     fn manager() -> DapSessionManager {
         let workspace = std::env::temp_dir();
@@ -795,8 +798,9 @@ mod tests {
             .send_event("stopped", json!({ "reason": "breakpoint", "threadId": 4 }))
             .await;
         let stop = client
-            .wait_for_stop_or_terminate(0, Duration::from_secs(10))
-            .await;
+            .wait_for_stop_or_terminate(0, DEADLINE)
+            .await
+            .expect("the adapter is there");
         assert_eq!(stop, (DapSessionStatus::Stopped, false));
         register(mgr, "stopped", Some("/app"), client).await;
         adapter
@@ -831,6 +835,96 @@ mod tests {
         assert!(resumed.timed_out);
         assert_eq!(resumed.state, DapSessionStatus::Running);
         assert_eq!(resumed.snapshot.stop_reason, None);
+    }
+
+    #[tokio::test]
+    async fn the_answer_to_a_cancelled_resume_still_counts() {
+        for (answer, status, stop_reason) in [
+            (
+                Err("no thread 4"),
+                DapSessionStatus::Stopped,
+                Some("breakpoint"),
+            ),
+            (Ok(json!({})), DapSessionStatus::Running, None),
+        ] {
+            let mgr = manager();
+            let mut adapter = stopped_session(&mgr).await;
+            tokio::select! {
+                resumed = mgr.continue_exec(CALLER, None, None, DEADLINE) => {
+                    panic!("nobody has read the answer yet: {resumed:?}")
+                }
+                _ = adapter.answer("continue", answer) => {}
+            }
+
+            // Answers are read in their order.
+            let (threads, _) = tokio::join!(
+                mgr.threads(CALLER, None),
+                adapter.answer("threads", Ok(json!({ "threads": [] }))),
+            );
+            threads.expect("the session goes on");
+            let listed = mgr.list_sessions(CALLER).await;
+            assert_eq!(listed[0].status, status);
+            assert_eq!(listed[0].stop_reason.as_deref(), stop_reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_comes_before_the_answer_to_a_resume_counts() {
+        let mgr = manager();
+        let mut adapter = stopped_session(&mgr).await;
+        let (resumed, ()) = tokio::join!(mgr.step_over(CALLER, None, None, DEADLINE), async {
+            let (request_seq, command, _) = adapter.next_request().await.expect("a request");
+            adapter
+                .send_event("stopped", json!({ "reason": "step" }))
+                .await;
+            adapter
+                .send(&DapWireMessage::Response {
+                    seq: 0,
+                    request_seq,
+                    success: true,
+                    command,
+                    message: None,
+                    body: None,
+                })
+                .await;
+        });
+        let resumed = resumed.expect("next");
+        assert_eq!(resumed.state, DapSessionStatus::Stopped);
+        assert_eq!(resumed.snapshot.stop_reason.as_deref(), Some("step"));
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_is_not_the_end_of_the_program() {
+        for command in ["continue", "pause"] {
+            for has_terminated in [true, false] {
+                let mgr = manager();
+                let mut adapter = stopped_session(&mgr).await;
+                let play = async {
+                    adapter.answer(command, Ok(json!({}))).await;
+                    if has_terminated {
+                        adapter.send_event("terminated", json!({})).await;
+                    }
+                    drop(adapter);
+                };
+                let result = if command == "pause" {
+                    let (paused, ()) = tokio::join!(mgr.pause(CALLER, None, None, DEADLINE), play);
+                    paused.map(|summary| summary.status)
+                } else {
+                    let (resumed, ()) =
+                        tokio::join!(mgr.continue_exec(CALLER, None, None, DEADLINE), play);
+                    resumed.map(|outcome| outcome.state)
+                };
+                if has_terminated {
+                    let status = result.expect("the adapter said what happened");
+                    assert_eq!(status, DapSessionStatus::Terminated);
+                } else {
+                    assert!(
+                        matches!(&result, Err(DapError::ConnectionLost(_))),
+                        "{command}: {result:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

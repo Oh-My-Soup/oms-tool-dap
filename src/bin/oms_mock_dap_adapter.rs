@@ -322,6 +322,13 @@ fn handle_request<W: Write>(
             )?;
         }
 
+        "continue" if has_flag("--break-connection") => {
+            send_response(state, out, request_seq, "continue", None)?;
+            out.write_all(b"no frame\r\n\r\n")?;
+            out.flush()?;
+            live_on();
+        }
+
         "continue" => {
             state.continue_count += 1;
             send_response(
@@ -699,11 +706,23 @@ const TOP_FRAME_ID: u64 = 7;
 /// - `--answer-launch-late`: answer `launch` only after `configurationDone`, as debugpy does.
 /// - `--ignore-pause`: take `pause` without stopping the program.
 /// - `--ignore-disconnect`: never answer `disconnect`.
+/// - `--break-connection`: answer `continue`, then break the protocol and live on.
+/// - `--read-nothing`: live without reading a request.
 fn has_flag(flag: &str) -> bool {
     std::env::args().any(|arg| arg == flag)
 }
 
+/// Do nothing until somebody kills the adapter, also after its input was closed.
+fn live_on() -> ! {
+    loop {
+        std::thread::park();
+    }
+}
+
 fn main() {
+    if has_flag("--read-nothing") {
+        live_on();
+    }
     let mut state = MockAdapterState {
         next_seq: 1,
         next_bp_id: 1,
