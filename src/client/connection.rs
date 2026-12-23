@@ -147,10 +147,6 @@ async fn write_in_time(
         })
 }
 
-fn pipe_closed() -> DapError {
-    DapError::TransportClosed("DAP stdin pipe is closed".to_owned())
-}
-
 pub(super) struct Connection {
     /// Read by [`write_messages`]. Closed together with the pipe.
     requests: mpsc::Sender<Outgoing>,
@@ -201,6 +197,18 @@ impl Connection {
             .map_or(Ok(()), |fault| Err(fault.to_error()))
     }
 
+    /// Why the connection ends, for a call that finds the pipe closed. That can be a moment before
+    /// [`Self::end`]. On Windows, the adapter can also answer a request before its write is over.
+    async fn end_reason(&self) -> DapError {
+        loop {
+            let changed = self.changed.notified();
+            if let Err(reason) = self.check_open() {
+                return reason;
+            }
+            changed.await;
+        }
+    }
+
     /// Send a request and wait until it is written.
     async fn send(&self, request: &DapWireMessage, timeout: Duration) -> Result<(), DapError> {
         let (sender, written) = oneshot::channel();
@@ -209,14 +217,15 @@ impl Connection {
             timeout,
             written: sender,
         };
-        self.requests
-            .send(outgoing)
-            .await
-            .map_err(|_closed| pipe_closed())?;
-        // Part of the request may have arrived.
-        written
-            .await
-            .map_err(|_closed| DapError::ConnectionLost("DAP stdin pipe is closed".to_owned()))
+        if self.requests.send(outgoing).await.is_err() {
+            return Err(self.end_reason().await);
+        }
+        if written.await.is_err() {
+            // Part of the request may have arrived.
+            let reason = self.end_reason().await;
+            return Err(DapError::ConnectionLost(reason.to_string()));
+        }
+        Ok(())
     }
 
     /// Send a request. `timeout` counts for sending it, and again for its answer.
@@ -437,8 +446,52 @@ impl Drop for PendingAnswer {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+
     use super::*;
     use crate::framing::DEFAULT_MAX_FRAME_BYTES;
+
+    /// Longer than any step here takes.
+    const DEADLINE: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn a_closed_pipe_is_reported_with_the_reason_of_the_end() {
+        let runtime = LiveDapRuntimeState::new(64, 16);
+        let (connection, requests) = Connection::new(1024, runtime);
+        let connection = Arc::new(connection);
+        // The adapter answers with a frame that is too large before the request is written.
+        let (writer, _input) = tokio::io::duplex(16);
+        let answer = b"Content-Length: 67108864\r\n\r\n".as_slice();
+        let mut early = std::pin::pin!(connection.begin_request("early", None, DEADLINE));
+        assert_waits(&mut early).await;
+        let fault = connection
+            .run(answer, 1024, Box::new(writer), requests, DEADLINE)
+            .await;
+
+        // The adapter is killed now, and the calls have to wait for the end.
+        let mut late = std::pin::pin!(connection.begin_request("late", None, DEADLINE));
+        assert_waits(&mut early).await;
+        assert_waits(&mut late).await;
+        connection.end(fault).await;
+        let early = early.await.map(drop);
+        assert!(
+            matches!(&early, Err(DapError::ConnectionLost(reason)) if reason.contains("67108864")),
+            "{early:?}"
+        );
+        let late = late.await.map(drop);
+        assert!(
+            matches!(&late, Err(DapError::FrameTooLarge { .. })),
+            "{late:?}"
+        );
+    }
+
+    async fn assert_waits(call: &mut (impl Future + Unpin)) {
+        tokio::select! {
+            biased;
+            _ = call => panic!("the call must wait"),
+            () = std::future::ready(()) => {}
+        }
+    }
 
     #[tokio::test]
     async fn a_request_that_somebody_waits_for_is_not_skipped() {
