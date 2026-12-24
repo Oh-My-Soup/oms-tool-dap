@@ -316,21 +316,33 @@ fn full_access_capabilities() -> [CapabilitySpec; 2] {
     ]
 }
 
-/// Refuse to run code in an adapter without a sandbox if the user did not see that when the call
-/// was approved, for example because the session started after that. An empty list comes from a
-/// caller that does not check capabilities.
+/// Refuse to start or run code in an adapter without a sandbox if the user did not see that when
+/// the call was approved, for example because the session started after that. An empty list comes
+/// from a caller that does not check capabilities.
 fn check_full_access_granted(
     action: DebugAction,
     granted: &[CapabilitySpec],
 ) -> Result<(), DapError> {
-    let is_granted = granted.iter().any(|capability| {
+    if granted.is_empty() {
+        return Ok(());
+    }
+    let has_host_fs = granted.iter().any(|capability| {
         matches!(
             capability,
             CapabilitySpec::FsWrite { root_handle, .. }
                 if root_handle.as_str() == HOST_FILESYSTEM_HANDLE
         )
     });
-    if granted.is_empty() || is_granted {
+    let has_network_spawn = granted.iter().any(|capability| {
+        matches!(
+            capability,
+            CapabilitySpec::ProcessSpawn {
+                allow_network: true,
+                ..
+            }
+        )
+    });
+    if has_host_fs && has_network_spawn {
         return Ok(());
     }
     Err(DapError::CapabilityDenied {
@@ -350,8 +362,6 @@ fn static_handle(id: &str) -> ResourceHandleId {
 #[async_trait]
 impl Tool for DapTool {
     fn descriptor(&self) -> ToolDescriptor {
-        let adapter_handle = static_handle(DAP_ADAPTER_PROGRAM_HANDLE);
-        let debug_ctrl_handle = static_handle(DEBUG_CONTROL_HANDLE);
         let root_handle = static_handle(WORKSPACE_ROOT_HANDLE);
 
         let mut description = "Debug workspace programs over the Debug Adapter Protocol (DAP). Read-only inspection actions (`sessions`, `threads`, `stack_trace`, `scopes`, `variables`, `disassemble`, `read_memory`, `loaded_sources`, `modules`, `output`, `evaluate(watch)`) run under `SchedulingClass::Read` / `ApprovalSeverity::Low`, while execution and mutating actions (`launch`, `attach` [Critical], `set_breakpoint`, `remove_breakpoint`, `set_instruction_breakpoint`, `continue`, `step_*`, `pause`, `evaluate(repl)`, `disconnect`, `terminate`) require `DebugControl` / `ProcessSpawn` authority.".to_owned();
@@ -367,8 +377,9 @@ impl Tool for DapTool {
             .filter(|adapter| adapter.execution_mode == DapExecutionMode::CleanEnvProcess)
             .map(|adapter| adapter.name.as_str())
             .collect();
-        if self.config.execution_mode == DapExecutionMode::CleanEnvProcess || !unconfined.is_empty()
-        {
+        let has_unconfined = self.config.execution_mode == DapExecutionMode::CleanEnvProcess
+            || !unconfined.is_empty();
+        if has_unconfined {
             description.push_str(
                 " The adapter and the debugged program are not sandboxed: they have the full access of the user.",
             );
@@ -378,6 +389,28 @@ impl Tool for DapTool {
                 description.push('.');
             }
         }
+
+        let mut required_capabilities = if has_unconfined {
+            full_access_capabilities().to_vec()
+        } else {
+            vec![CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: vec![
+                    static_handle(DAP_ADAPTER_PROGRAM_HANDLE),
+                    static_handle(DEBUG_CONTROL_HANDLE),
+                ],
+                allow_network: false,
+            }]
+        };
+        required_capabilities.push(CapabilitySpec::FsRead {
+            root_handle,
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: None,
+                allow_list_dir: true,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        });
 
         ToolDescriptor {
             tool_id: DAP_TOOL_ID.to_owned(),
@@ -464,22 +497,7 @@ impl Tool for DapTool {
             approval_severity: ApprovalSeverity::High,
             speculation_class: SpeculationClass::None,
             mount_mode: MountMode::LazyXdev,
-            required_capabilities: vec![
-                CapabilitySpec::ProcessSpawn {
-                    allowed_program_handles: vec![adapter_handle, debug_ctrl_handle],
-                    allow_network: false,
-                },
-                CapabilitySpec::FsRead {
-                    root_handle,
-                    subpath: None,
-                    constraints: FsConstraints {
-                        max_read_bytes: None,
-                        allow_list_dir: true,
-                        allow_subdirectories: true,
-                        allowed_extensions: Vec::new(),
-                    },
-                },
-            ],
+            required_capabilities,
         }
     }
 
@@ -571,6 +589,13 @@ impl Tool for DapTool {
         // 1. Classify action (`Read`/`Low` vs `Exec`/`High` or `Critical`) & enforce kernel capabilities!
         let classification = input.classify()?;
         let principal_opt = self.authorize_action(&invocation, &classification).await?;
+
+        if matches!(input.action, DebugAction::Launch | DebugAction::Attach) {
+            let adapter = self.config.adapter_to_start(&input)?;
+            if adapter.execution_mode == DapExecutionMode::CleanEnvProcess {
+                check_full_access_granted(input.action, &invocation.granted_capabilities)?;
+            }
+        }
 
         let mgr = self.get_or_init_manager().await?;
         let caller = invocation.session_id;

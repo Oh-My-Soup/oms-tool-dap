@@ -2058,3 +2058,360 @@ async fn a_session_id_is_given_only_once() {
     );
     tool.shutdown_all().await;
 }
+
+#[test]
+fn descriptor_advertises_full_access_when_an_adapter_is_unconfined() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let confined = DapTool::new(DapToolConfig::new(tmp.path()).with_adapter(adapter(
+        "boxed",
+        &[],
+        DapExecutionMode::OsConfined,
+    )));
+    let confined_caps = confined.descriptor().required_capabilities;
+    assert_eq!(oms_contracts::wide_authority_notice(&confined_caps), None);
+    assert!(confined_caps.iter().any(|capability| matches!(
+        capability,
+        CapabilitySpec::ProcessSpawn {
+            allow_network: false,
+            ..
+        }
+    )));
+    assert!(!confined_caps.iter().any(|capability| matches!(
+        capability,
+        CapabilitySpec::FsWrite { root_handle, .. }
+            if root_handle.as_str() == oms_contracts::HOST_FILESYSTEM_HANDLE
+    )));
+
+    let unconfined_mode = DapTool::new(
+        DapToolConfig::new(tmp.path()).with_execution_mode(DapExecutionMode::CleanEnvProcess),
+    );
+    let mixed_adapters = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter(adapter("boxed", &[], DapExecutionMode::OsConfined))
+            .with_adapter(adapter(
+                "free",
+                &["python"],
+                DapExecutionMode::CleanEnvProcess,
+            )),
+    );
+
+    for tool in [unconfined_mode, mixed_adapters] {
+        let caps = tool.descriptor().required_capabilities;
+        assert_eq!(
+            oms_contracts::wide_authority_notice(&caps),
+            Some("NO SANDBOX"),
+            "descriptor must trigger NO SANDBOX notice: {caps:?}"
+        );
+        assert!(
+            caps.iter().any(|capability| matches!(
+                capability,
+                CapabilitySpec::ProcessSpawn {
+                    allow_network: true,
+                    ..
+                }
+            )),
+            "descriptor must advertise network-enabled ProcessSpawn: {caps:?}"
+        );
+        assert!(
+            !caps.iter().any(|capability| matches!(
+                capability,
+                CapabilitySpec::ProcessSpawn {
+                    allow_network: false,
+                    ..
+                }
+            )),
+            "descriptor must replace allow_network=false ProcessSpawn: {caps:?}"
+        );
+        assert!(
+            caps.iter().any(|capability| matches!(
+                capability,
+                CapabilitySpec::FsWrite { root_handle, .. }
+                    if root_handle.as_str() == oms_contracts::HOST_FILESYSTEM_HANDLE
+            )),
+            "descriptor must advertise HOST_FILESYSTEM_HANDLE write: {caps:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unconfined_launch_attach_and_eval_require_both_host_fs_and_network_spawn_grants() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+
+    let mut config = DapToolConfig::new(tmp.path()).with_adapter(adapter(
+        "free",
+        &["free"],
+        DapExecutionMode::CleanEnvProcess,
+    ));
+    if ADAPTER_MODE == DapExecutionMode::OsConfined {
+        config = config.with_adapter(adapter("boxed", &[], DapExecutionMode::OsConfined));
+    }
+    let tool = DapTool::new(config);
+    let session = SessionId::new(41);
+
+    let ws_read = CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+        subpath: None,
+        constraints: FsConstraints::default(),
+    };
+    let host_fs_write = CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new(oms_contracts::HOST_FILESYSTEM_HANDLE).unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    };
+    let spawn = |allow_network| CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![
+            ResourceHandleId::new(oms_tool_dap::DAP_ADAPTER_PROGRAM_HANDLE).unwrap(),
+            ResourceHandleId::new(oms_tool_dap::DEBUG_CONTROL_HANDLE).unwrap(),
+        ],
+        allow_network,
+    };
+
+    let sandbox_only = vec![spawn(false), ws_read.clone()];
+    let host_fs_without_network = vec![spawn(false), host_fs_write.clone(), ws_read.clone()];
+    let network_without_host_fs = vec![spawn(true), ws_read.clone()];
+    let host_fs_without_spawn = vec![host_fs_write.clone(), ws_read.clone()];
+
+    let launch_free = serde_json::json!({
+        "action": "launch",
+        "session_id": "free-launch",
+        "adapter": "free",
+        "program": "app"
+    });
+    let attach_free = serde_json::json!({
+        "action": "attach",
+        "session_id": "free-attach",
+        "adapter": "free",
+        "pid": 1234
+    });
+
+    for (label, args) in [("launch", &launch_free), ("attach", &attach_free)] {
+        for (grant_name, grants) in [
+            ("sandbox_only", &sandbox_only),
+            ("host_fs_without_network", &host_fs_without_network),
+            ("network_without_host_fs", &network_without_host_fs),
+        ] {
+            let refused = tool
+                .execute(
+                    make_invocation(session, 1, args.clone(), grants.clone()),
+                    make_ctx(1),
+                )
+                .await
+                .expect_err(&format!(
+                    "unconfined {label} must reject insufficient grant `{grant_name}`"
+                ));
+            assert!(
+                matches!(&refused, SdkError::CapabilityDenied(reason) if reason.contains("not sandboxed")),
+                "expected not-sandboxed denial for {label} with {grant_name}, got {refused:?}"
+            );
+        }
+    }
+
+    // No session may have been started by any denied launch/attach.
+    let listed = tool
+        .execute(
+            make_invocation(
+                session,
+                2,
+                serde_json::json!({ "action": "sessions" }),
+                vec![ws_read.clone()],
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("sessions");
+    assert_eq!(
+        listed.details_json["sessions"].as_array().map(Vec::len),
+        Some(0)
+    );
+
+    // Confined launch still succeeds with sandbox-only grants on Unix.
+    if ADAPTER_MODE == DapExecutionMode::OsConfined {
+        let launch_boxed = serde_json::json!({
+            "action": "launch",
+            "session_id": "boxed-launch",
+            "adapter": "boxed",
+            "program": "app",
+            "stop_on_entry": true
+        });
+        tool.execute(
+            make_invocation(session, 3, launch_boxed, sandbox_only.clone()),
+            make_ctx(3),
+        )
+        .await
+        .expect("confined launch succeeds with sandbox-only grants");
+    }
+
+    // Full-access grants admit unconfined launch and attach.
+    let launch_grants = tool
+        .invocation_capabilities(&launch_free)
+        .expect("launch capabilities");
+    tool.execute(
+        make_invocation(session, 4, launch_free, launch_grants),
+        make_ctx(4),
+    )
+    .await
+    .expect("unconfined launch succeeds with full-access grants");
+
+    let attach_grants = tool
+        .invocation_capabilities(&attach_free)
+        .expect("attach capabilities");
+    tool.execute(
+        make_invocation(session, 5, attach_free, attach_grants),
+        make_ctx(5),
+    )
+    .await
+    .expect("unconfined attach succeeds with full-access grants");
+
+    // Running code on the unconfined session also requires BOTH host FS write AND network spawn.
+    let eval_watch = serde_json::json!({
+        "action": "evaluate",
+        "session_id": "free-launch",
+        "expression": "1",
+        "context": "watch"
+    });
+    for (grant_name, grants) in [
+        ("sandbox_only", &sandbox_only),
+        ("host_fs_without_network", &host_fs_without_network),
+        ("network_without_host_fs", &network_without_host_fs),
+        ("host_fs_without_spawn", &host_fs_without_spawn),
+    ] {
+        let refused = tool
+            .execute(
+                make_invocation(session, 6, eval_watch.clone(), grants.clone()),
+                make_ctx(6),
+            )
+            .await
+            .expect_err(&format!(
+                "unconfined evaluate(watch) must reject insufficient grant `{grant_name}`"
+            ));
+        assert!(
+            matches!(&refused, SdkError::CapabilityDenied(reason) if reason.contains("not sandboxed")),
+            "expected not-sandboxed denial for evaluate(watch) with {grant_name}, got {refused:?}"
+        );
+    }
+
+    let eval_grants = tool
+        .invocation_capabilities(&eval_watch)
+        .expect("evaluate capabilities");
+    tool.execute(
+        make_invocation(session, 7, eval_watch, eval_grants),
+        make_ctx(7),
+    )
+    .await
+    .expect("unconfined evaluate(watch) succeeds with full-access grants");
+
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn unconfined_rpc_server_advertises_no_sandbox_and_enforces_full_access_grants() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("target_app"), b"bin").expect("write target_app");
+
+    let mut child = tokio::process::Command::new(dap_rpc_server_bin())
+        .arg("--handshake")
+        .arg("--connection-epoch=8")
+        .arg("--workspace-dir")
+        .arg(tmp.path())
+        .arg("--adapter-name=mock-dap")
+        .arg("--adapter-bin")
+        .arg(mock_dap_adapter_bin())
+        .arg("--unconfined")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn oms-tool-dap --unconfined");
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms-dap-rpc-test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+    let client = RpcToolClient::from_child(
+        &mut child,
+        ConnectionEpoch::new(8),
+        host_info,
+        Arc::new(DenyAllHostCapProxy::new("unused in dap test")),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .expect("RpcToolClient handshake");
+
+    let tools = client.list_tools().await.expect("list_tools");
+    assert_eq!(tools.len(), 1);
+    let descriptor_caps = tools[0].required_capabilities.clone();
+    assert_eq!(
+        oms_contracts::wide_authority_notice(&descriptor_caps),
+        Some("NO SANDBOX"),
+        "RPC tool descriptor under --unconfined must trigger NO SANDBOX: {descriptor_caps:?}"
+    );
+
+    let session = SessionId::initial();
+    let sandbox_only = vec![
+        CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![
+                ResourceHandleId::new(oms_tool_dap::DAP_ADAPTER_PROGRAM_HANDLE).unwrap(),
+                ResourceHandleId::new(oms_tool_dap::DEBUG_CONTROL_HANDLE).unwrap(),
+            ],
+            allow_network: false,
+        },
+        CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+            subpath: None,
+            constraints: FsConstraints::default(),
+        },
+    ];
+    let launch_args_json = serde_json::json!({
+        "action": "launch",
+        "session_id": "rpc-unconfined",
+        "program": "target_app"
+    });
+    let refused = client
+        .invoke_tool(make_invocation(
+            session,
+            1,
+            launch_args_json.clone(),
+            sandbox_only,
+        ))
+        .await
+        .expect_err("unconfined RPC launch must reject sandbox-only grants");
+    assert!(
+        matches!(&refused, SdkError::CapabilityDenied(reason) if reason.contains("not sandboxed")),
+        "expected not-sandboxed denial, got {refused:?}"
+    );
+
+    let launched = client
+        .invoke_tool(make_invocation(
+            session,
+            2,
+            launch_args_json,
+            descriptor_caps,
+        ))
+        .await
+        .expect("unconfined RPC launch succeeds with descriptor capabilities");
+    assert!(!launched.is_error);
+
+    let _ = client
+        .invoke_tool(make_invocation(
+            session,
+            3,
+            serde_json::json!({ "action": "disconnect" }),
+            Vec::new(),
+        ))
+        .await;
+    client.shutdown();
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("oms-tool-dap exits promptly")
+        .expect("wait child");
+    assert!(status.success());
+}
