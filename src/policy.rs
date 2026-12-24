@@ -317,6 +317,73 @@ pub fn classify_debug_action(
     }
 }
 
+/// Whether `allowed_program_handles` authorizes spawning or controlling debug adapters.
+pub(crate) fn authorizes_debug_program_handle(
+    allowed_program_handles: &[ResourceHandleId],
+) -> bool {
+    allowed_program_handles.iter().any(|handle| {
+        matches!(
+            handle.as_str(),
+            DEBUG_CONTROL_HANDLE | DAP_ADAPTER_PROGRAM_HANDLE
+        )
+    })
+}
+
+/// Kernel capability set required to start or run code in an unconfined (`CleanEnvProcess`)
+/// debug adapter, which has unrestricted filesystem, process, and network access.
+pub(crate) fn unconfined_kernel_capability_set(workspace_scope: ResourceScope) -> CapabilitySet {
+    let mut flags = CapFlags::empty();
+    flags.fs_read = true;
+    flags.fs_write = true;
+    flags.process_spawn = true;
+    flags.network_connect = true;
+    CapabilitySet {
+        flags,
+        resource_scope: workspace_scope,
+        secret_scope: ResourceScope::Empty,
+    }
+}
+
+/// Evaluate `oms_kernel::admit_capability` for starting or running code in an unconfined
+/// (`CleanEnvProcess`) debug adapter against `layers`.
+pub(crate) fn authorize_unconfined_action_with_kernel(
+    action: DebugAction,
+    layers: &AuthorityLayers,
+    workspace_scope: ResourceScope,
+) -> Result<CapabilitySet, DapError> {
+    let required = unconfined_kernel_capability_set(workspace_scope);
+    let eff = layers.effective();
+    if !eff.flags.fs_read {
+        return Err(DapError::CapabilityDenied {
+            action: action.as_str().to_owned(),
+            reason: "unconfined debug adapter requires `FsRead` capability grant".to_owned(),
+        });
+    }
+    if !eff.flags.process_spawn {
+        return Err(DapError::CapabilityDenied {
+            action: action.as_str().to_owned(),
+            reason: "unconfined debug adapter requires `ProcessSpawn` capability grant".to_owned(),
+        });
+    }
+    if !eff.flags.fs_write {
+        return Err(DapError::CapabilityDenied {
+            action: action.as_str().to_owned(),
+            reason: "unconfined debug adapter requires `FsWrite` capability grant".to_owned(),
+        });
+    }
+    if !eff.flags.network_connect {
+        return Err(DapError::CapabilityDenied {
+            action: action.as_str().to_owned(),
+            reason: "unconfined debug adapter requires `NetworkConnect` capability grant"
+                .to_owned(),
+        });
+    }
+    admit_capability(layers, &required).map_err(|_| DapError::CapabilityDenied {
+        action: action.as_str().to_owned(),
+        reason: "requested workspace scope exceeds effective session authority".to_owned(),
+    })
+}
+
 /// Evaluate `oms_kernel::admit_capability` for a classified [`DebugAction`] against `layers`.
 ///
 /// Read-only inspection actions (`stack_trace`, `variables`, `evaluate(watch)`, etc.) succeed
@@ -372,20 +439,14 @@ pub fn authorize_debug_action_from_specs(
                 allowed_program_handles,
                 allow_network,
             } => {
-                let matches_debug = allowed_program_handles.iter().any(|handle| {
-                    matches!(
-                        handle.as_str(),
-                        DEBUG_CONTROL_HANDLE | DAP_ADAPTER_PROGRAM_HANDLE
-                    )
-                });
-                if matches_debug {
+                if authorizes_debug_program_handle(allowed_program_handles) {
                     flags.process_spawn = true;
                     has_debug_control_handle = true;
+                    if *allow_network {
+                        flags.network_connect = true;
+                    }
+                    has_resource = true;
                 }
-                if *allow_network {
-                    flags.network_connect = true;
-                }
-                has_resource = true;
             }
             CapabilitySpec::SessionRead { .. } => {
                 flags.session_read = true;

@@ -2415,3 +2415,741 @@ async fn unconfined_rpc_server_advertises_no_sandbox_and_enforces_full_access_gr
         .expect("wait child");
     assert!(status.success());
 }
+
+#[tokio::test]
+async fn unconfined_actions_reject_subpath_restricted_and_byte_capped_host_fs_grants() {
+    use oms_contracts::RelativeResourcePath;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+
+    let tool = DapTool::new(DapToolConfig::new(tmp.path()).with_adapter(adapter(
+        "free",
+        &["free"],
+        DapExecutionMode::CleanEnvProcess,
+    )));
+    let session = SessionId::new(42);
+
+    let ws_read = CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+        subpath: None,
+        constraints: FsConstraints::default(),
+    };
+    let full_spawn = CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![
+            ResourceHandleId::new(oms_tool_dap::DAP_ADAPTER_PROGRAM_HANDLE).unwrap(),
+            ResourceHandleId::new(oms_tool_dap::DEBUG_CONTROL_HANDLE).unwrap(),
+        ],
+        allow_network: true,
+    };
+    let host_write = |subpath: Option<RelativeResourcePath>, max_write_bytes: Option<u64>| {
+        CapabilitySpec::FsWrite {
+            root_handle: ResourceHandleId::new(oms_contracts::HOST_FILESYSTEM_HANDLE).unwrap(),
+            subpath,
+            max_write_bytes,
+        }
+    };
+
+    let subpath_tmp = RelativeResourcePath::parse("tmp").expect("relative subpath");
+    let invalid_grant_sets = [
+        (
+            "byte_capped_host_fs",
+            vec![
+                full_spawn.clone(),
+                host_write(None, Some(1024)),
+                ws_read.clone(),
+            ],
+        ),
+        (
+            "subpath_restricted_host_fs",
+            vec![
+                full_spawn.clone(),
+                host_write(Some(subpath_tmp.clone()), None),
+                ws_read.clone(),
+            ],
+        ),
+        (
+            "root_subpath_with_byte_cap",
+            vec![
+                full_spawn.clone(),
+                host_write(Some(RelativeResourcePath::root()), Some(u64::MAX)),
+                ws_read.clone(),
+            ],
+        ),
+        (
+            "split_subpath_and_byte_cap_writes",
+            vec![
+                full_spawn.clone(),
+                host_write(Some(subpath_tmp), None),
+                host_write(None, Some(4096)),
+                ws_read.clone(),
+            ],
+        ),
+    ];
+
+    let launch_free = serde_json::json!({
+        "action": "launch",
+        "session_id": "free-fs-check",
+        "adapter": "free",
+        "program": "app",
+        "stop_on_entry": true
+    });
+    let attach_free = serde_json::json!({
+        "action": "attach",
+        "session_id": "free-fs-attach",
+        "adapter": "free",
+        "pid": 1234
+    });
+
+    for (label, args) in [("launch", &launch_free), ("attach", &attach_free)] {
+        for (grant_name, grants) in &invalid_grant_sets {
+            let refused = tool
+                .execute(
+                    make_invocation(session, 1, args.clone(), grants.clone()),
+                    make_ctx(1),
+                )
+                .await
+                .expect_err(&format!(
+                    "unconfined {label} must reject `{grant_name}` grant"
+                ));
+            assert!(
+                matches!(&refused, SdkError::CapabilityDenied(reason) if reason.contains("not sandboxed")),
+                "expected not-sandboxed denial for {label} with {grant_name}, got {refused:?}"
+            );
+        }
+    }
+
+    // Root subpath (`""`) with `max_write_bytes: None` is equivalent to `subpath: None` and admitted.
+    let root_unbounded_grants = vec![
+        full_spawn.clone(),
+        host_write(Some(RelativeResourcePath::root()), None),
+        ws_read.clone(),
+    ];
+    tool.execute(
+        make_invocation(session, 2, launch_free, root_unbounded_grants.clone()),
+        make_ctx(2),
+    )
+    .await
+    .expect("unconfined launch succeeds with root host-filesystem write and no byte cap");
+
+    // Running code (`evaluate(watch)`) on the unconfined session also rejects restricted FsWrite grants.
+    let eval_watch = serde_json::json!({
+        "action": "evaluate",
+        "session_id": "free-fs-check",
+        "expression": "counter + 1",
+        "context": "watch"
+    });
+    for (grant_name, grants) in &invalid_grant_sets {
+        let refused = tool
+            .execute(
+                make_invocation(session, 3, eval_watch.clone(), grants.clone()),
+                make_ctx(3),
+            )
+            .await
+            .expect_err(&format!(
+                "unconfined evaluate(watch) must reject `{grant_name}` grant"
+            ));
+        assert!(
+            matches!(&refused, SdkError::CapabilityDenied(reason) if reason.contains("not sandboxed")),
+            "expected not-sandboxed denial for evaluate(watch) with {grant_name}, got {refused:?}"
+        );
+    }
+
+    tool.execute(
+        make_invocation(session, 4, eval_watch, root_unbounded_grants),
+        make_ctx(4),
+    )
+    .await
+    .expect("unconfined evaluate(watch) succeeds with root unbounded host-filesystem write");
+
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn unconfined_actions_require_debug_program_handle_on_network_enabled_process_spawn() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+
+    let tool = DapTool::new(DapToolConfig::new(tmp.path()).with_adapter(adapter(
+        "free",
+        &["free"],
+        DapExecutionMode::CleanEnvProcess,
+    )));
+    let session = SessionId::new(43);
+
+    let ws_read = CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+        subpath: None,
+        constraints: FsConstraints::default(),
+    };
+    let host_fs_write = CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new(oms_contracts::HOST_FILESYSTEM_HANDLE).unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    };
+    let spawn = |handles: &[&str], allow_network: bool| CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: handles
+            .iter()
+            .map(|handle| ResourceHandleId::new(*handle).unwrap())
+            .collect(),
+        allow_network,
+    };
+
+    let split_dap_and_unrelated = vec![
+        spawn(&[oms_tool_dap::DAP_ADAPTER_PROGRAM_HANDLE], false),
+        spawn(&["unrelated-program"], true),
+        host_fs_write.clone(),
+        ws_read.clone(),
+    ];
+    let split_control_and_empty = vec![
+        spawn(&[oms_tool_dap::DEBUG_CONTROL_HANDLE], false),
+        spawn(&[], true),
+        host_fs_write.clone(),
+        ws_read.clone(),
+    ];
+    let empty_handles_network_spawn =
+        vec![spawn(&[], true), host_fs_write.clone(), ws_read.clone()];
+    let unrelated_network_spawn = vec![
+        spawn(&["unrelated-program"], true),
+        host_fs_write.clone(),
+        ws_read.clone(),
+    ];
+
+    let launch_free = serde_json::json!({
+        "action": "launch",
+        "session_id": "free-handles",
+        "adapter": "free",
+        "program": "app",
+        "stop_on_entry": true
+    });
+    let attach_free = serde_json::json!({
+        "action": "attach",
+        "session_id": "free-handles-attach",
+        "adapter": "free",
+        "pid": 1234
+    });
+
+    // Split grants must NOT satisfy unconfined launch or attach.
+    for (label, args) in [("launch", &launch_free), ("attach", &attach_free)] {
+        for (grant_name, grants) in [
+            ("split_dap_and_unrelated", &split_dap_and_unrelated),
+            ("split_control_and_empty", &split_control_and_empty),
+        ] {
+            let refused = tool
+                .execute(
+                    make_invocation(session, 1, args.clone(), grants.clone()),
+                    make_ctx(1),
+                )
+                .await
+                .expect_err(&format!(
+                    "unconfined {label} must reject split ProcessSpawn grant `{grant_name}`"
+                ));
+            assert!(
+                matches!(&refused, SdkError::CapabilityDenied(reason) if reason.contains("not sandboxed")),
+                "expected not-sandboxed denial for {label} with {grant_name}, got {refused:?}"
+            );
+        }
+    }
+
+    // Launch with valid single-spec network spawn authorizing `dap-adapter`.
+    let dap_handle_grants = vec![
+        spawn(&[oms_tool_dap::DAP_ADAPTER_PROGRAM_HANDLE], true),
+        host_fs_write.clone(),
+        ws_read.clone(),
+    ];
+    let debug_control_grants = vec![
+        spawn(&[oms_tool_dap::DEBUG_CONTROL_HANDLE], true),
+        host_fs_write.clone(),
+        ws_read.clone(),
+    ];
+    tool.execute(
+        make_invocation(session, 2, launch_free, dap_handle_grants.clone()),
+        make_ctx(2),
+    )
+    .await
+    .expect("unconfined launch succeeds with single-spec dap-adapter network spawn");
+
+    // Non-exec evaluate contexts (`watch`, `hover`, `variables`, `clipboard`) on an unconfined
+    // session must reject empty, unrelated, and split ProcessSpawn grants.
+    for context in ["watch", "hover", "variables", "clipboard"] {
+        let eval_args = serde_json::json!({
+            "action": "evaluate",
+            "session_id": "free-handles",
+            "expression": "counter + 1",
+            "context": context
+        });
+        for (grant_name, grants) in [
+            ("empty_handles_network_spawn", &empty_handles_network_spawn),
+            ("unrelated_network_spawn", &unrelated_network_spawn),
+            ("split_dap_and_unrelated", &split_dap_and_unrelated),
+            ("split_control_and_empty", &split_control_and_empty),
+        ] {
+            let refused = tool
+                .execute(
+                    make_invocation(session, 3, eval_args.clone(), grants.clone()),
+                    make_ctx(3),
+                )
+                .await
+                .expect_err(&format!(
+                    "unconfined evaluate({context}) must reject `{grant_name}`"
+                ));
+            assert!(
+                matches!(&refused, SdkError::CapabilityDenied(reason) if reason.contains("not sandboxed")),
+                "expected not-sandboxed denial for evaluate({context}) with {grant_name}, got {refused:?}"
+            );
+        }
+
+        // Single-spec grant authorizing `debug-control` with `allow_network: true` succeeds.
+        tool.execute(
+            make_invocation(session, 4, eval_args, debug_control_grants.clone()),
+            make_ctx(4),
+        )
+        .await
+        .expect("unconfined evaluate succeeds with debug-control network spawn");
+    }
+
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn authority_layers_enforce_fs_write_and_network_connect_for_unconfined_adapters() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+
+    let scope = ResourceScope::Single(51);
+    let session = SessionId::new(44);
+
+    let make_layers =
+        |fs_read: bool, process_spawn: bool, fs_write: bool, network_connect: bool| {
+            let mut flags = CapFlags::empty();
+            flags.fs_read = fs_read;
+            flags.process_spawn = process_spawn;
+            flags.fs_write = fs_write;
+            flags.network_connect = network_connect;
+            let cap_set = CapabilitySet {
+                flags,
+                resource_scope: scope,
+                secret_scope: ResourceScope::Empty,
+            };
+            AuthorityLayers {
+                admin: CapabilitySet::unbounded(),
+                user: CapabilitySet::unbounded(),
+                module: CapabilitySet::unbounded(),
+                session: cap_set,
+                parent: CapabilitySet::unbounded(),
+                invocation: cap_set,
+            }
+        };
+
+    let full_grants = vec![
+        CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![
+                ResourceHandleId::new(oms_tool_dap::DAP_ADAPTER_PROGRAM_HANDLE).unwrap(),
+                ResourceHandleId::new(oms_tool_dap::DEBUG_CONTROL_HANDLE).unwrap(),
+            ],
+            allow_network: true,
+        },
+        CapabilitySpec::FsWrite {
+            root_handle: ResourceHandleId::new(oms_contracts::HOST_FILESYSTEM_HANDLE).unwrap(),
+            subpath: None,
+            max_write_bytes: None,
+        },
+        CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+            subpath: None,
+            constraints: FsConstraints::default(),
+        },
+    ];
+
+    let launch_free = serde_json::json!({
+        "action": "launch",
+        "session_id": "free-kernel",
+        "adapter": "free",
+        "program": "app",
+        "stop_on_entry": true
+    });
+    let attach_free = serde_json::json!({
+        "action": "attach",
+        "session_id": "free-kernel-attach",
+        "adapter": "free",
+        "pid": 1234
+    });
+
+    // Pre-launch an unconfined session in a shared manager to exercise `can_run_code()` actions.
+    let mgr = Arc::new(
+        DapSessionManager::new(
+            tmp.path(),
+            DapClientConfig::for_workspace(tmp.path()),
+            DapExecutionMode::CleanEnvProcess,
+        )
+        .expect("manager"),
+    );
+    mgr.launch(
+        session,
+        DapLaunchRequest {
+            dap_session_id: Some("pre-unconfined".to_owned()),
+            adapter_name: "free".to_owned(),
+            adapter_program: mock_dap_adapter_bin(),
+            adapter_args: Vec::new(),
+            program: "app".to_owned(),
+            program_args: Vec::new(),
+            cwd: None,
+            stop_on_entry: true,
+            accepts_directory_program: false,
+            principal: None,
+            runtime: None,
+        },
+    )
+    .await
+    .expect("pre-launch unconfined session");
+
+    let no_write_layers = make_layers(true, true, false, true);
+    let no_network_layers = make_layers(true, true, true, false);
+    let readonly_layers = make_layers(true, false, false, false);
+    let full_layers = make_layers(true, true, true, true);
+
+    // 1. Layers forbidding fs_write or network_connect deny unconfined launch, attach, and
+    //    `can_run_code()` actions with both full-access and empty invocation grants.
+    for (layer_name, layers) in [
+        ("no_fs_write", no_write_layers),
+        ("no_network_connect", no_network_layers),
+    ] {
+        let mut cfg = DapToolConfig::new(tmp.path())
+            .with_adapter(adapter(
+                "free",
+                &["free"],
+                DapExecutionMode::CleanEnvProcess,
+            ))
+            .with_authority_layers(layers, scope);
+        if ADAPTER_MODE == DapExecutionMode::OsConfined {
+            cfg = cfg.with_adapter(adapter("boxed", &[], DapExecutionMode::OsConfined));
+        }
+        let tool = DapTool::with_session_manager(cfg, Arc::clone(&mgr));
+
+        for grants in [full_grants.clone(), Vec::new()] {
+            for args in [
+                launch_free.clone(),
+                attach_free.clone(),
+                serde_json::json!({
+                    "action": "evaluate",
+                    "session_id": "pre-unconfined",
+                    "expression": "counter + 1",
+                    "context": "watch"
+                }),
+                serde_json::json!({
+                    "action": "evaluate",
+                    "session_id": "pre-unconfined",
+                    "expression": "counter + 1",
+                    "context": "repl"
+                }),
+                serde_json::json!({
+                    "action": "continue",
+                    "session_id": "pre-unconfined"
+                }),
+                serde_json::json!({
+                    "action": "set_breakpoint",
+                    "session_id": "pre-unconfined",
+                    "file": "app",
+                    "line": 1
+                }),
+            ] {
+                let err = tool
+                    .execute(
+                        make_invocation(session, 1, args.clone(), grants.clone()),
+                        make_ctx(1),
+                    )
+                    .await
+                    .expect_err(&format!("{layer_name} must deny unconfined action {args}"));
+                assert!(
+                    matches!(err, SdkError::CapabilityDenied(_)),
+                    "expected CapabilityDenied for {layer_name} on {args}, got {err:?}"
+                );
+            }
+        }
+
+        // Read-only non-code-running inspection on the unconfined session still succeeds.
+        tool.execute(
+            make_invocation(
+                session,
+                2,
+                serde_json::json!({ "action": "threads", "session_id": "pre-unconfined" }),
+                Vec::new(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("threads inspection remains allowed");
+
+        // Confined launch and execution actions still succeed without fs_write / network_connect.
+        if ADAPTER_MODE == DapExecutionMode::OsConfined {
+            let boxed_sid = format!("boxed-{layer_name}");
+            tool.execute(
+                make_invocation(
+                    session,
+                    20,
+                    serde_json::json!({
+                        "action": "launch",
+                        "session_id": boxed_sid,
+                        "adapter": "boxed",
+                        "program": "app",
+                        "stop_on_entry": true
+                    }),
+                    Vec::new(),
+                ),
+                make_ctx(20),
+            )
+            .await
+            .expect("confined launch succeeds without fs_write or network_connect");
+            tool.execute(
+                make_invocation(
+                    session,
+                    21,
+                    serde_json::json!({
+                        "action": "evaluate",
+                        "session_id": boxed_sid,
+                        "expression": "counter + 1",
+                        "context": "watch"
+                    }),
+                    Vec::new(),
+                ),
+                make_ctx(21),
+            )
+            .await
+            .expect("confined evaluate(watch) succeeds without fs_write or network_connect");
+        }
+    }
+
+    // 2. Read-only authority_layers with EMPTY granted_capabilities must deny `evaluate(watch)`
+    //    (and hover/variables/clipboard) on an unconfined session while allowing `threads`.
+    let readonly_tool = DapTool::with_session_manager(
+        DapToolConfig::new(tmp.path())
+            .with_adapter(adapter(
+                "free",
+                &["free"],
+                DapExecutionMode::CleanEnvProcess,
+            ))
+            .with_authority_layers(readonly_layers, scope),
+        Arc::clone(&mgr),
+    );
+    for context in ["watch", "hover", "variables", "clipboard"] {
+        let err = readonly_tool
+            .execute(
+                make_invocation(
+                    session,
+                    3,
+                    serde_json::json!({
+                        "action": "evaluate",
+                        "session_id": "pre-unconfined",
+                        "expression": "counter + 1",
+                        "context": context
+                    }),
+                    Vec::new(),
+                ),
+                make_ctx(3),
+            )
+            .await
+            .expect_err(&format!(
+                "readonly authority_layers must deny unconfined evaluate({context}) with empty grants"
+            ));
+        assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err:?}");
+    }
+    readonly_tool
+        .execute(
+            make_invocation(
+                session,
+                4,
+                serde_json::json!({ "action": "threads", "session_id": "pre-unconfined" }),
+                Vec::new(),
+            ),
+            make_ctx(4),
+        )
+        .await
+        .expect("readonly authority_layers still admits non-code-running threads");
+
+    // 3. Full authority_layers (fs_read + process_spawn + fs_write + network_connect) admits
+    //    unconfined launch, attach, and evaluate(watch).
+    let full_tool = DapTool::with_session_manager(
+        DapToolConfig::new(tmp.path())
+            .with_adapter(adapter(
+                "free",
+                &["free"],
+                DapExecutionMode::CleanEnvProcess,
+            ))
+            .with_authority_layers(full_layers, scope),
+        Arc::clone(&mgr),
+    );
+    full_tool
+        .execute(
+            make_invocation(session, 5, launch_free, full_grants.clone()),
+            make_ctx(5),
+        )
+        .await
+        .expect("full authority_layers admits unconfined launch");
+    full_tool
+        .execute(
+            make_invocation(
+                session,
+                6,
+                serde_json::json!({
+                    "action": "evaluate",
+                    "session_id": "free-kernel",
+                    "expression": "counter + 1",
+                    "context": "watch"
+                }),
+                full_grants,
+            ),
+            make_ctx(6),
+        )
+        .await
+        .expect("full authority_layers admits unconfined evaluate(watch)");
+
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn parent_capabilities_enforce_unconfined_attenuation_even_after_confined_launch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+
+    let scope = ResourceScope::Single(52);
+    let session = SessionId::new(45);
+
+    let make_parent_caps = |fs_write: bool, network_connect: bool| {
+        let mut flags = CapFlags::empty();
+        flags.fs_read = true;
+        flags.process_spawn = true;
+        flags.fs_write = fs_write;
+        flags.network_connect = network_connect;
+        flags.delegate = true;
+        CapabilitySet {
+            flags,
+            resource_scope: scope,
+            secret_scope: ResourceScope::Empty,
+        }
+    };
+
+    let launch_free = serde_json::json!({
+        "action": "launch",
+        "session_id": "free-parent",
+        "adapter": "free",
+        "program": "app",
+        "stop_on_entry": true
+    });
+    let attach_free = serde_json::json!({
+        "action": "attach",
+        "session_id": "free-parent-attach",
+        "adapter": "free",
+        "pid": 1234
+    });
+
+    // 1. Explicit parent_capabilities missing fs_write or network_connect deny unconfined launch
+    //    and attach, even after a confined launch succeeded for the same OMS session.
+    for (label, parent_caps) in [
+        ("neither_write_nor_network", make_parent_caps(false, false)),
+        ("missing_fs_write", make_parent_caps(false, true)),
+        ("missing_network_connect", make_parent_caps(true, false)),
+    ] {
+        let mut cfg = DapToolConfig::new(tmp.path())
+            .with_adapter(adapter(
+                "free",
+                &["free"],
+                DapExecutionMode::CleanEnvProcess,
+            ))
+            .with_parent_capabilities(parent_caps, scope);
+        if ADAPTER_MODE == DapExecutionMode::OsConfined {
+            cfg = cfg.with_adapter(adapter("boxed", &[], DapExecutionMode::OsConfined));
+        }
+        let tool = DapTool::new(cfg);
+
+        if ADAPTER_MODE == DapExecutionMode::OsConfined {
+            tool.execute(
+                make_invocation(
+                    session,
+                    1,
+                    serde_json::json!({
+                        "action": "launch",
+                        "session_id": "boxed-first",
+                        "adapter": "boxed",
+                        "program": "app",
+                        "stop_on_entry": true
+                    }),
+                    Vec::new(),
+                ),
+                make_ctx(1),
+            )
+            .await
+            .expect("confined launch succeeds first");
+        }
+
+        for (action_name, args) in [("launch", &launch_free), ("attach", &attach_free)] {
+            let err = tool
+                .execute(
+                    make_invocation(session, 2, args.clone(), Vec::new()),
+                    make_ctx(2),
+                )
+                .await
+                .expect_err(&format!(
+                    "{label} parent_capabilities must deny unconfined {action_name}"
+                ));
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "expected CapabilityDenied for {label} on {action_name}, got {err:?}"
+            );
+        }
+
+        tool.shutdown_all().await;
+    }
+
+    // 2. Full parent_capabilities admit both unconfined and confined adapters in the same OMS
+    //    session, and `revoke_session` kills all of them.
+    let mut full_cfg = DapToolConfig::new(tmp.path())
+        .with_adapter(adapter(
+            "free",
+            &["free"],
+            DapExecutionMode::CleanEnvProcess,
+        ))
+        .with_parent_capabilities(make_parent_caps(true, true), scope);
+    if ADAPTER_MODE == DapExecutionMode::OsConfined {
+        full_cfg = full_cfg.with_adapter(adapter("boxed", &[], DapExecutionMode::OsConfined));
+    }
+    let full_tool = DapTool::new(full_cfg);
+
+    full_tool
+        .execute(
+            make_invocation(session, 3, launch_free, Vec::new()),
+            make_ctx(3),
+        )
+        .await
+        .expect("full parent_capabilities admits unconfined launch");
+
+    let mut expected_killed = 1;
+    if ADAPTER_MODE == DapExecutionMode::OsConfined {
+        full_tool
+            .execute(
+                make_invocation(
+                    session,
+                    4,
+                    serde_json::json!({
+                        "action": "launch",
+                        "session_id": "boxed-second",
+                        "adapter": "boxed",
+                        "program": "app",
+                        "stop_on_entry": true
+                    }),
+                    Vec::new(),
+                ),
+                make_ctx(4),
+            )
+            .await
+            .expect("confined launch in same session succeeds");
+        expected_killed = 2;
+    }
+
+    let killed = full_tool.revoke_session(session).await.expect("revoke");
+    assert_eq!(
+        killed.len(),
+        expected_killed,
+        "revoking the session must kill both unconfined and confined adapters"
+    );
+    full_tool.shutdown_all().await;
+}

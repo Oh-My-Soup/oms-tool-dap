@@ -8,7 +8,7 @@ use oms_sdk::SdkError;
 use serde_json::json;
 
 use super::{
-    DapToolConfig,
+    DapToolConfig, DebugAdapter,
     input::DapToolInput,
     render::{build_dap_output, format_continue_outcome, format_summary_lines},
 };
@@ -19,9 +19,15 @@ use crate::{
     types::{DapEvaluateContext, DapSessionStatus},
 };
 
+/// Pre-resolved and authorized adapter + principal pair for `launch` and `attach`.
+pub(super) struct AuthorizedAdapterLaunch {
+    pub(super) adapter: DebugAdapter,
+    pub(super) principal: Arc<DapAdapterPrincipal>,
+}
+
 impl DapToolConfig {
     /// Run a call that was authorized. `dap_sid` is the debug session that it may reach, and
-    /// `principal_opt` the authority for an adapter that it starts.
+    /// `launch_target` the pre-resolved adapter and attenuated principal for `launch`/`attach`.
     pub(super) async fn run_action(
         &self,
         mgr: &DapSessionManager,
@@ -29,7 +35,7 @@ impl DapToolConfig {
         dap_sid: Option<&str>,
         input: DapToolInput,
         classification: DebugActionClassification,
-        principal_opt: Option<Arc<DapAdapterPrincipal>>,
+        launch_target: Option<AuthorizedAdapterLaunch>,
     ) -> Result<ToolOutput, SdkError> {
         let wait_timeout = input
             .timeout_ms
@@ -40,7 +46,10 @@ impl DapToolConfig {
                 let program = input.program.as_deref().ok_or_else(|| {
                     DapError::InvalidArgument("`program` is required for `launch`".to_owned())
                 })?;
-                let adapter = self.adapter_to_start(&input)?;
+                let (adapter, principal_opt) = match launch_target {
+                    Some(target) => (target.adapter, Some(target.principal)),
+                    None => (self.adapter_to_start(&input)?, None),
+                };
 
                 let snapshot = mgr
                     .launch(
@@ -73,7 +82,10 @@ impl DapToolConfig {
             }
 
             DebugAction::Attach => {
-                let adapter = self.adapter_to_start(&input)?;
+                let (adapter, principal_opt) = match launch_target {
+                    Some(target) => (target.adapter, Some(target.principal)),
+                    None => (self.adapter_to_start(&input)?, None),
+                };
 
                 let snapshot = mgr
                     .attach(
