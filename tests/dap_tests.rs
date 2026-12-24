@@ -1074,6 +1074,9 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
     .expect("RpcToolClient handshake");
 
     assert_eq!(client.peer_info().module_id, MODULE_ID);
+    let tools = client.list_tools().await.expect("list_tools");
+    assert_eq!(tools.len(), 1);
+    let descriptor_caps = tools[0].required_capabilities.clone();
     let sess = SessionId::initial();
 
     // 1. launch over Protobuf RPC
@@ -1086,7 +1089,7 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
                 "session_id": "rpc-dap-1",
                 "program": "target_app"
             }),
-            Vec::new(),
+            descriptor_caps.clone(),
         ))
         .await
         .expect("RPC launch");
@@ -1106,7 +1109,7 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
                 "file": "src/main.rs",
                 "line": 12
             }),
-            Vec::new(),
+            descriptor_caps.clone(),
         ))
         .await
         .expect("RPC set_breakpoint");
@@ -1119,7 +1122,7 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
             sess,
             3,
             serde_json::json!({ "action": "continue" }),
-            Vec::new(),
+            descriptor_caps.clone(),
         ))
         .await
         .expect("RPC continue");
@@ -1131,7 +1134,7 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
             sess,
             4,
             serde_json::json!({ "action": "stack_trace" }),
-            Vec::new(),
+            descriptor_caps.clone(),
         ))
         .await
         .expect("RPC stack_trace");
@@ -1148,7 +1151,7 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
                 "action": "variables",
                 "variable_ref": 200
             }),
-            Vec::new(),
+            descriptor_caps.clone(),
         ))
         .await
         .expect("RPC variables");
@@ -1166,7 +1169,7 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
                 "action": "launch",
                 "program": "/etc/passwd"
             }),
-            Vec::new(),
+            descriptor_caps.clone(),
         ))
         .await
         .expect_err("outside-workspace program over RPC must fail closed");
@@ -1178,7 +1181,7 @@ async fn test_8_protobuf_rpc_stdio_server_full_dap_roundtrip() {
             sess,
             7,
             serde_json::json!({ "action": "disconnect" }),
-            Vec::new(),
+            descriptor_caps,
         ))
         .await
         .expect("RPC disconnect");
@@ -1352,13 +1355,14 @@ async fn adapter_can_write_file(mode: Option<DapExecutionMode>) -> bool {
     if let Some(mode) = mode {
         config = config.with_execution_mode(mode);
     }
-    DapTool::new(config)
-        .execute(
-            make_invocation(SessionId::new(1), 1, launch_args("one"), Vec::new()),
-            make_ctx(1),
-        )
-        .await
-        .expect_err("the adapter exits without answering");
+    let tool = DapTool::new(config);
+    let grants = tool.descriptor().required_capabilities;
+    tool.execute(
+        make_invocation(SessionId::new(1), 1, launch_args("one"), grants),
+        make_ctx(1),
+    )
+    .await
+    .expect_err("the adapter exits without answering");
     marker.exists()
 }
 
@@ -1510,9 +1514,10 @@ async fn an_adapter_that_ends_during_a_request_leaves_the_outcome_unknown() {
             .with_adapter_command("ends", program, args.iter().copied())
             .with_execution_mode(DapExecutionMode::CleanEnvProcess),
     );
+    let tool_grants = tool.descriptor().required_capabilities;
     let error = tool
         .execute(
-            make_invocation(SessionId::new(1), 1, launch_args("one"), Vec::new()),
+            make_invocation(SessionId::new(1), 1, launch_args("one"), tool_grants),
             make_ctx(1),
         )
         .await
@@ -1524,9 +1529,10 @@ async fn an_adapter_that_ends_during_a_request_leaves_the_outcome_unknown() {
             .with_adapter_command("missing", "/nonexistent/adapter", [""; 0])
             .with_execution_mode(DapExecutionMode::CleanEnvProcess),
     );
+    let missing_grants = missing.descriptor().required_capabilities;
     let error = missing
         .execute(
-            make_invocation(SessionId::new(1), 1, launch_args("one"), Vec::new()),
+            make_invocation(SessionId::new(1), 1, launch_args("one"), missing_grants),
             make_ctx(1),
         )
         .await
@@ -1549,9 +1555,10 @@ async fn revoking_a_session_kills_its_adapters_in_both_modes() {
                 .with_execution_mode(mode),
         );
         let (revoked, other) = (SessionId::new(1), SessionId::new(2));
+        let descriptor_caps = tool.descriptor().required_capabilities;
         let run = |session: SessionId, call_id: u64, args: serde_json::Value| {
             tool.execute(
-                make_invocation(session, call_id, args, Vec::new()),
+                make_invocation(session, call_id, args, descriptor_caps.clone()),
                 make_ctx(call_id),
             )
         };
@@ -1590,9 +1597,10 @@ async fn results_contain_no_terminal_control_sequences() {
             .with_adapter_command("mock", mock_dap_adapter_bin(), std::iter::empty::<String>())
             .with_execution_mode(ADAPTER_MODE),
     );
+    let descriptor_caps = tool.descriptor().required_capabilities;
     let run = |call_id: u64, args: serde_json::Value| {
         tool.execute(
-            make_invocation(SessionId::new(1), call_id, args, Vec::new()),
+            make_invocation(SessionId::new(1), call_id, args, descriptor_caps.clone()),
             make_ctx(call_id),
         )
     };
@@ -1677,8 +1685,11 @@ async fn running_code_in_an_adapter_without_a_sandbox_asks_for_full_access() {
         notice(&on("free", runs_code[0].clone())),
         Some("NO SANDBOX")
     );
-    run(start("free"), Vec::new()).await.expect("launch");
-    run(start("boxed"), Vec::new()).await.expect("launch");
+    let descriptor_caps = tool.descriptor().required_capabilities;
+    run(start("free"), descriptor_caps.clone())
+        .await
+        .expect("launch");
+    run(start("boxed"), descriptor_caps).await.expect("launch");
 
     for args in runs_code {
         assert_eq!(notice(&on("free", args.clone())), Some("NO SANDBOX"));
@@ -1723,8 +1734,12 @@ async fn ending_adapters_does_not_wait_for_answers_that_cannot_come() {
             .with_adapter_command("mock", mock_dap_adapter_bin(), ["--ignore-disconnect"])
             .with_execution_mode(DapExecutionMode::CleanEnvProcess),
     );
+    let descriptor_caps = tool.descriptor().required_capabilities;
     let run = |session: SessionId, args: serde_json::Value| {
-        tool.execute(make_invocation(session, 1, args, Vec::new()), make_ctx(1))
+        tool.execute(
+            make_invocation(session, 1, args, descriptor_caps.clone()),
+            make_ctx(1),
+        )
     };
     let session = SessionId::new(1);
 
@@ -1762,8 +1777,9 @@ fn mock_tool(workspace: &Path, flags: &[&str]) -> DapTool {
 }
 
 async fn run(tool: &DapTool, args: serde_json::Value) -> Result<ToolOutput, SdkError> {
+    let grants = tool.descriptor().required_capabilities;
     tool.execute(
-        make_invocation(SessionId::new(1), 1, args, Vec::new()),
+        make_invocation(SessionId::new(1), 1, args, grants),
         make_ctx(1),
     )
     .await
@@ -1825,7 +1841,8 @@ async fn a_cancelled_wait_ends_and_keeps_the_session() {
     let mut ctx = make_ctx(2);
     ctx.cancel = signal;
     let args = serde_json::json!({ "action": "pause", "timeout_ms": 600_000 });
-    let pause = tool.execute(make_invocation(SessionId::new(1), 2, args, Vec::new()), ctx);
+    let grants = tool.descriptor().required_capabilities;
+    let pause = tool.execute(make_invocation(SessionId::new(1), 2, args, grants), ctx);
     let both = async {
         tokio::join!(pause, async {
             cancel.send(true).expect("the call listens");
@@ -1984,7 +2001,8 @@ async fn a_cancelled_change_of_a_breakpoint_is_recorded() {
         let (cancel, signal) = CancelSignal::channel();
         let mut ctx = make_ctx(2);
         ctx.cancel = signal;
-        let call = tool.execute(make_invocation(SessionId::new(1), 2, args, Vec::new()), ctx);
+        let grants = tool.descriptor().required_capabilities;
+        let call = tool.execute(make_invocation(SessionId::new(1), 2, args, grants), ctx);
         let (changed, ()) = tokio::join!(call, async {
             cancel.send(true).expect("the call listens");
         });
@@ -2374,10 +2392,24 @@ async fn unconfined_rpc_server_advertises_no_sandbox_and_enforces_full_access_gr
         "session_id": "rpc-unconfined",
         "program": "target_app"
     });
-    let refused = client
+    let empty_refused = client
         .invoke_tool(make_invocation(
             session,
             1,
+            launch_args_json.clone(),
+            Vec::new(),
+        ))
+        .await
+        .expect_err("unconfined RPC launch must reject empty invocation grants");
+    assert!(
+        matches!(&empty_refused, SdkError::CapabilityDenied(reason) if reason.contains("not sandboxed")),
+        "expected not-sandboxed denial for empty grants, got {empty_refused:?}"
+    );
+
+    let refused = client
+        .invoke_tool(make_invocation(
+            session,
+            2,
             launch_args_json.clone(),
             sandbox_only,
         ))
@@ -2391,9 +2423,9 @@ async fn unconfined_rpc_server_advertises_no_sandbox_and_enforces_full_access_gr
     let launched = client
         .invoke_tool(make_invocation(
             session,
-            2,
+            3,
             launch_args_json,
-            descriptor_caps,
+            descriptor_caps.clone(),
         ))
         .await
         .expect("unconfined RPC launch succeeds with descriptor capabilities");
@@ -2402,9 +2434,9 @@ async fn unconfined_rpc_server_advertises_no_sandbox_and_enforces_full_access_gr
     let _ = client
         .invoke_tool(make_invocation(
             session,
-            3,
+            4,
             serde_json::json!({ "action": "disconnect" }),
-            Vec::new(),
+            descriptor_caps,
         ))
         .await;
     client.shutdown();
@@ -2601,6 +2633,18 @@ async fn unconfined_actions_require_debug_program_handle_on_network_enabled_proc
         host_fs_write.clone(),
         ws_read.clone(),
     ];
+    let split_dap_and_debug_control = vec![
+        spawn(&[oms_tool_dap::DAP_ADAPTER_PROGRAM_HANDLE], false),
+        spawn(&[oms_tool_dap::DEBUG_CONTROL_HANDLE], true),
+        host_fs_write.clone(),
+        ws_read.clone(),
+    ];
+    let split_dap_and_empty = vec![
+        spawn(&[oms_tool_dap::DAP_ADAPTER_PROGRAM_HANDLE], false),
+        spawn(&[], true),
+        host_fs_write.clone(),
+        ws_read.clone(),
+    ];
     let split_control_and_empty = vec![
         spawn(&[oms_tool_dap::DEBUG_CONTROL_HANDLE], false),
         spawn(&[], true),
@@ -2629,11 +2673,13 @@ async fn unconfined_actions_require_debug_program_handle_on_network_enabled_proc
         "pid": 1234
     });
 
-    // Split grants must NOT satisfy unconfined launch or attach.
+    // Split grants must NOT satisfy unconfined launch or attach (including splitting
+    // `dap-adapter` without network and `debug-control` with network).
     for (label, args) in [("launch", &launch_free), ("attach", &attach_free)] {
         for (grant_name, grants) in [
             ("split_dap_and_unrelated", &split_dap_and_unrelated),
-            ("split_control_and_empty", &split_control_and_empty),
+            ("split_dap_and_debug_control", &split_dap_and_debug_control),
+            ("split_dap_and_empty", &split_dap_and_empty),
         ] {
             let refused = tool
                 .execute(
@@ -3081,10 +3127,11 @@ async fn parent_capabilities_enforce_unconfined_attenuation_even_after_confined_
             .expect("confined launch succeeds first");
         }
 
+        let descriptor_caps = tool.descriptor().required_capabilities;
         for (action_name, args) in [("launch", &launch_free), ("attach", &attach_free)] {
             let err = tool
                 .execute(
-                    make_invocation(session, 2, args.clone(), Vec::new()),
+                    make_invocation(session, 2, args.clone(), descriptor_caps.clone()),
                     make_ctx(2),
                 )
                 .await
@@ -3092,8 +3139,12 @@ async fn parent_capabilities_enforce_unconfined_attenuation_even_after_confined_
                     "{label} parent_capabilities must deny unconfined {action_name}"
                 ));
             assert!(
-                matches!(err, SdkError::CapabilityDenied(_)),
-                "expected CapabilityDenied for {label} on {action_name}, got {err:?}"
+                matches!(
+                    &err,
+                    SdkError::CapabilityDenied(reason)
+                        if reason.contains("exceed parent session authority")
+                ),
+                "expected authority amplification denial for {label} on {action_name}, got {err:?}"
             );
         }
 
@@ -3113,10 +3164,11 @@ async fn parent_capabilities_enforce_unconfined_attenuation_even_after_confined_
         full_cfg = full_cfg.with_adapter(adapter("boxed", &[], DapExecutionMode::OsConfined));
     }
     let full_tool = DapTool::new(full_cfg);
+    let full_descriptor_caps = full_tool.descriptor().required_capabilities;
 
     full_tool
         .execute(
-            make_invocation(session, 3, launch_free, Vec::new()),
+            make_invocation(session, 3, launch_free, full_descriptor_caps.clone()),
             make_ctx(3),
         )
         .await
@@ -3136,7 +3188,7 @@ async fn parent_capabilities_enforce_unconfined_attenuation_even_after_confined_
                         "program": "app",
                         "stop_on_entry": true
                     }),
-                    Vec::new(),
+                    full_descriptor_caps,
                 ),
                 make_ctx(4),
             )
@@ -3152,4 +3204,408 @@ async fn parent_capabilities_enforce_unconfined_attenuation_even_after_confined_
         "revoking the session must kill both unconfined and confined adapters"
     );
     full_tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn unconfined_actions_fail_closed_on_empty_invocation_grants() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+
+    let session = SessionId::new(46);
+
+    // 1. Default config (no authority_layers, no parent_capabilities, require_invocation_grants=false)
+    //    with an unconfined adapter via `with_adapter_command` + `with_execution_mode(CleanEnvProcess)`.
+    let default_cmd_tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter_command("mock", mock_dap_adapter_bin(), std::iter::empty::<String>())
+            .with_execution_mode(DapExecutionMode::CleanEnvProcess),
+    );
+    for (label, args) in [
+        (
+            "launch",
+            serde_json::json!({
+                "action": "launch",
+                "session_id": "empty-cmd-launch",
+                "program": "app",
+                "stop_on_entry": true
+            }),
+        ),
+        (
+            "attach",
+            serde_json::json!({
+                "action": "attach",
+                "session_id": "empty-cmd-attach",
+                "pid": 1234
+            }),
+        ),
+    ] {
+        let refused = default_cmd_tool
+            .execute(make_invocation(session, 1, args, Vec::new()), make_ctx(1))
+            .await
+            .expect_err(&format!(
+                "unconfined {label} must fail closed on empty invocation grants"
+            ));
+        assert!(
+            matches!(&refused, SdkError::CapabilityDenied(reason) if reason.contains("not sandboxed")),
+            "expected not-sandboxed denial for empty-grant {label}, got {refused:?}"
+        );
+    }
+    let listed_cmd = default_cmd_tool
+        .execute(
+            make_invocation(
+                session,
+                2,
+                serde_json::json!({ "action": "sessions" }),
+                Vec::new(),
+            ),
+            make_ctx(2),
+        )
+        .await
+        .expect("sessions");
+    assert_eq!(
+        listed_cmd.details_json["sessions"].as_array().map(Vec::len),
+        Some(0),
+        "empty-grant launch/attach must not start any session"
+    );
+
+    // 2. Named unconfined adapter via `with_adapter`: empty grants fail closed on launch, attach,
+    //    and every code-running action against a live unconfined session.
+    let tool = DapTool::new(DapToolConfig::new(tmp.path()).with_adapter(adapter(
+        "free",
+        &["free"],
+        DapExecutionMode::CleanEnvProcess,
+    )));
+    let descriptor_caps = tool.descriptor().required_capabilities;
+    assert_eq!(
+        oms_contracts::wide_authority_notice(&descriptor_caps),
+        Some("NO SANDBOX")
+    );
+
+    let launch_free = serde_json::json!({
+        "action": "launch",
+        "session_id": "empty-named-launch",
+        "adapter": "free",
+        "program": "app",
+        "stop_on_entry": true
+    });
+    let attach_free = serde_json::json!({
+        "action": "attach",
+        "session_id": "empty-named-attach",
+        "adapter": "free",
+        "pid": 1234
+    });
+
+    for (label, args) in [("launch", &launch_free), ("attach", &attach_free)] {
+        let refused = tool
+            .execute(
+                make_invocation(session, 3, args.clone(), Vec::new()),
+                make_ctx(3),
+            )
+            .await
+            .expect_err(&format!(
+                "named unconfined {label} must fail closed on empty grants"
+            ));
+        assert!(
+            matches!(&refused, SdkError::CapabilityDenied(reason) if reason.contains("not sandboxed")),
+            "expected not-sandboxed denial for {label}, got {refused:?}"
+        );
+    }
+
+    // Explicit descriptor capabilities admit launch.
+    tool.execute(
+        make_invocation(session, 4, launch_free, descriptor_caps.clone()),
+        make_ctx(4),
+    )
+    .await
+    .expect("unconfined launch succeeds with explicit descriptor capabilities");
+
+    // Every code-running action on the unconfined session must fail closed on empty grants.
+    let code_running_actions = [
+        serde_json::json!({ "action": "evaluate", "session_id": "empty-named-launch", "expression": "counter + 1", "context": "watch" }),
+        serde_json::json!({ "action": "evaluate", "session_id": "empty-named-launch", "expression": "counter + 1", "context": "hover" }),
+        serde_json::json!({ "action": "evaluate", "session_id": "empty-named-launch", "expression": "counter + 1", "context": "variables" }),
+        serde_json::json!({ "action": "evaluate", "session_id": "empty-named-launch", "expression": "counter + 1", "context": "clipboard" }),
+        serde_json::json!({ "action": "evaluate", "session_id": "empty-named-launch", "expression": "counter + 1", "context": "repl" }),
+        serde_json::json!({ "action": "evaluate", "session_id": "empty-named-launch", "expression": "counter + 1" }),
+        serde_json::json!({ "action": "set_breakpoint", "session_id": "empty-named-launch", "file": "app", "line": 1 }),
+        serde_json::json!({ "action": "set_instruction_breakpoint", "session_id": "empty-named-launch", "instruction_reference": "0x401000" }),
+        serde_json::json!({ "action": "continue", "session_id": "empty-named-launch" }),
+        serde_json::json!({ "action": "step_over", "session_id": "empty-named-launch" }),
+        serde_json::json!({ "action": "step_in", "session_id": "empty-named-launch" }),
+        serde_json::json!({ "action": "step_out", "session_id": "empty-named-launch" }),
+        serde_json::json!({ "action": "write_memory", "session_id": "empty-named-launch", "memory_reference": "0x1000", "data": "AA==" }),
+        serde_json::json!({ "action": "custom_request", "session_id": "empty-named-launch", "command": "noop" }),
+    ];
+    for args in code_running_actions {
+        let refused = tool
+            .execute(
+                make_invocation(session, 5, args.clone(), Vec::new()),
+                make_ctx(5),
+            )
+            .await
+            .expect_err(&format!(
+                "unconfined code-running action {args} must fail closed on empty grants"
+            ));
+        assert!(
+            matches!(&refused, SdkError::CapabilityDenied(reason) if reason.contains("not sandboxed")),
+            "expected not-sandboxed denial for {args}, got {refused:?}"
+        );
+    }
+
+    // Providing descriptor capabilities explicitly admits code-running actions on the session.
+    tool.execute(
+        make_invocation(
+            session,
+            6,
+            serde_json::json!({
+                "action": "evaluate",
+                "session_id": "empty-named-launch",
+                "expression": "counter + 1",
+                "context": "watch"
+            }),
+            descriptor_caps,
+        ),
+        make_ctx(6),
+    )
+    .await
+    .expect("unconfined evaluate(watch) succeeds with explicit descriptor capabilities");
+
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn launch_and_attach_reject_debug_control_and_wrong_program_handles() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+
+    let mut cfg = DapToolConfig::new(tmp.path()).with_adapter(adapter(
+        "free",
+        &["free"],
+        DapExecutionMode::CleanEnvProcess,
+    ));
+    if ADAPTER_MODE == DapExecutionMode::OsConfined {
+        cfg = cfg.with_adapter(adapter("boxed", &[], DapExecutionMode::OsConfined));
+    }
+    let tool = DapTool::new(cfg);
+    let session = SessionId::new(47);
+
+    let ws_read = CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+        subpath: None,
+        constraints: FsConstraints::default(),
+    };
+    let host_fs_write = CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new(oms_contracts::HOST_FILESYSTEM_HANDLE).unwrap(),
+        subpath: None,
+        max_write_bytes: None,
+    };
+    let spawn = |handles: &[&str], allow_network: bool| CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: handles
+            .iter()
+            .map(|handle| ResourceHandleId::new(*handle).unwrap())
+            .collect(),
+        allow_network,
+    };
+
+    // 1. Unconfined launch/attach must reject `debug-control`, wrong, empty, and split handles,
+    //    and succeed only when `dap-adapter` is granted on a network-enabled ProcessSpawn.
+    let launch_free = serde_json::json!({
+        "action": "launch",
+        "session_id": "free-handle-launch",
+        "adapter": "free",
+        "program": "app",
+        "stop_on_entry": true
+    });
+    let attach_free = serde_json::json!({
+        "action": "attach",
+        "session_id": "free-handle-attach",
+        "adapter": "free",
+        "pid": 1234
+    });
+
+    let rejected_unconfined_sets = [
+        (
+            "debug_control_only",
+            vec![
+                spawn(&[oms_tool_dap::DEBUG_CONTROL_HANDLE], true),
+                host_fs_write.clone(),
+                ws_read.clone(),
+            ],
+        ),
+        (
+            "wrong_program_handle",
+            vec![
+                spawn(&["other-program"], true),
+                host_fs_write.clone(),
+                ws_read.clone(),
+            ],
+        ),
+        (
+            "empty_program_handles",
+            vec![spawn(&[], true), host_fs_write.clone(), ws_read.clone()],
+        ),
+        (
+            "split_adapter_no_net_and_debug_control_net",
+            vec![
+                spawn(&[oms_tool_dap::DAP_ADAPTER_PROGRAM_HANDLE], false),
+                spawn(&[oms_tool_dap::DEBUG_CONTROL_HANDLE], true),
+                host_fs_write.clone(),
+                ws_read.clone(),
+            ],
+        ),
+    ];
+
+    for (label, args) in [("launch", &launch_free), ("attach", &attach_free)] {
+        for (grant_name, grants) in &rejected_unconfined_sets {
+            let refused = tool
+                .execute(
+                    make_invocation(session, 1, args.clone(), grants.clone()),
+                    make_ctx(1),
+                )
+                .await
+                .expect_err(&format!("unconfined {label} must reject `{grant_name}`"));
+            assert!(
+                matches!(refused, SdkError::CapabilityDenied(_)),
+                "expected CapabilityDenied for unconfined {label} with {grant_name}, got {refused:?}"
+            );
+        }
+    }
+
+    // 2. Confined launch/attach must also reject `debug-control`, wrong, and empty handles,
+    //    and accept `dap-adapter` explicitly.
+    if ADAPTER_MODE == DapExecutionMode::OsConfined {
+        let launch_boxed = serde_json::json!({
+            "action": "launch",
+            "session_id": "boxed-handle-launch",
+            "adapter": "boxed",
+            "program": "app",
+            "stop_on_entry": true
+        });
+        let attach_boxed = serde_json::json!({
+            "action": "attach",
+            "session_id": "boxed-handle-attach",
+            "adapter": "boxed",
+            "pid": 1234
+        });
+
+        let rejected_confined_sets = [
+            (
+                "debug_control_only",
+                vec![
+                    spawn(&[oms_tool_dap::DEBUG_CONTROL_HANDLE], false),
+                    ws_read.clone(),
+                ],
+            ),
+            (
+                "wrong_program_handle",
+                vec![spawn(&["other-program"], false), ws_read.clone()],
+            ),
+            (
+                "empty_program_handles",
+                vec![spawn(&[], false), ws_read.clone()],
+            ),
+        ];
+
+        for (label, args) in [("launch", &launch_boxed), ("attach", &attach_boxed)] {
+            for (grant_name, grants) in &rejected_confined_sets {
+                let refused = tool
+                    .execute(
+                        make_invocation(session, 2, args.clone(), grants.clone()),
+                        make_ctx(2),
+                    )
+                    .await
+                    .expect_err(&format!("confined {label} must reject `{grant_name}`"));
+                assert!(
+                    matches!(
+                        &refused,
+                        SdkError::CapabilityDenied(reason)
+                            if reason.contains(oms_tool_dap::DAP_ADAPTER_PROGRAM_HANDLE)
+                    ),
+                    "expected dap-adapter denial for confined {label} with {grant_name}, got {refused:?}"
+                );
+            }
+        }
+
+        let confined_adapter_grants = vec![
+            spawn(&[oms_tool_dap::DAP_ADAPTER_PROGRAM_HANDLE], false),
+            ws_read.clone(),
+        ];
+        tool.execute(
+            make_invocation(session, 3, launch_boxed, confined_adapter_grants.clone()),
+            make_ctx(3),
+        )
+        .await
+        .expect("confined launch succeeds with dap-adapter handle");
+        tool.execute(
+            make_invocation(session, 4, attach_boxed, confined_adapter_grants),
+            make_ctx(4),
+        )
+        .await
+        .expect("confined attach succeeds with dap-adapter handle");
+
+        // Non-spawning debug control on the confined session still accepts `debug-control`.
+        tool.execute(
+            make_invocation(
+                session,
+                5,
+                serde_json::json!({
+                    "action": "set_breakpoint",
+                    "session_id": "boxed-handle-launch",
+                    "file": "app",
+                    "line": 1
+                }),
+                vec![
+                    spawn(&[oms_tool_dap::DEBUG_CONTROL_HANDLE], false),
+                    ws_read.clone(),
+                ],
+            ),
+            make_ctx(5),
+        )
+        .await
+        .expect("confined set_breakpoint still accepts debug-control handle");
+    }
+
+    // 3. Unconfined launch and attach succeed with `dap-adapter` + allow_network + host write.
+    let unconfined_adapter_grants = vec![
+        spawn(&[oms_tool_dap::DAP_ADAPTER_PROGRAM_HANDLE], true),
+        host_fs_write.clone(),
+        ws_read.clone(),
+    ];
+    tool.execute(
+        make_invocation(session, 6, launch_free, unconfined_adapter_grants.clone()),
+        make_ctx(6),
+    )
+    .await
+    .expect("unconfined launch succeeds with dap-adapter handle");
+    tool.execute(
+        make_invocation(session, 7, attach_free, unconfined_adapter_grants),
+        make_ctx(7),
+    )
+    .await
+    .expect("unconfined attach succeeds with dap-adapter handle");
+
+    // Non-spawning debug control on the unconfined session still accepts `debug-control` with
+    // network + host write.
+    tool.execute(
+        make_invocation(
+            session,
+            8,
+            serde_json::json!({
+                "action": "set_breakpoint",
+                "session_id": "free-handle-launch",
+                "file": "app",
+                "line": 1
+            }),
+            vec![
+                spawn(&[oms_tool_dap::DEBUG_CONTROL_HANDLE], true),
+                host_fs_write,
+                ws_read,
+            ],
+        ),
+        make_ctx(8),
+    )
+    .await
+    .expect("unconfined set_breakpoint still accepts debug-control handle");
+
+    tool.shutdown_all().await;
 }

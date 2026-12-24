@@ -35,7 +35,7 @@ use crate::{
         DAP_ADAPTER_PROGRAM_HANDLE, DEBUG_CONTROL_HANDLE, DapAdapterPrincipal, DapWorkspaceRoot,
         DebugAction, DebugActionClassification, WORKSPACE_ROOT_HANDLE,
         authorize_debug_action_from_specs, authorize_debug_action_with_kernel,
-        authorize_unconfined_action_with_kernel, authorizes_debug_program_handle,
+        authorize_unconfined_action_with_kernel, authorizes_program_handle_for_action,
         unconfined_kernel_capability_set,
     },
     session::{DapExecutionMode, DapSessionManager},
@@ -410,16 +410,17 @@ fn full_access_capabilities() -> [CapabilitySpec; 2] {
     ]
 }
 
-/// Refuse to start or run code in an adapter without a sandbox if the user did not see that when
-/// the call was approved, for example because the session started after that. An empty list comes
-/// from a caller that does not check capabilities.
+/// Refuse to start or run code in an adapter without a sandbox unless the invocation explicitly
+/// carries both unrestricted `FsWrite` on `host-filesystem` and network-enabled `ProcessSpawn`
+/// authorizing the required debug handle (`dap-adapter` for `launch`/`attach`, or
+/// `debug-control`/`dap-adapter` for running code on an existing session).
+///
+/// Always fails closed on an empty grant list so capability-unaware callers cannot bypass
+/// `NO SANDBOX` authorization.
 fn check_full_access_granted(
     action: DebugAction,
     granted: &[CapabilitySpec],
 ) -> Result<(), DapError> {
-    if granted.is_empty() {
-        return Ok(());
-    }
     let has_host_fs = granted.iter().any(|capability| {
         matches!(
             capability,
@@ -437,7 +438,7 @@ fn check_full_access_granted(
             CapabilitySpec::ProcessSpawn {
                 allowed_program_handles,
                 allow_network: true,
-            } if authorizes_debug_program_handle(allowed_program_handles)
+            } if authorizes_program_handle_for_action(action, allowed_program_handles)
         )
     });
     if has_host_fs && has_network_spawn {
@@ -692,7 +693,7 @@ impl Tool for DapTool {
 
         // 2. For `launch`/`attach`, resolve the adapter and check unconfined authority BEFORE
         //    attenuating or caching any session principal.
-        let launch_target = if matches!(input.action, DebugAction::Launch | DebugAction::Attach) {
+        let launch_target = if input.action.spawns_adapter() {
             let adapter = self.config.adapter_to_start(&input)?;
             if adapter.execution_mode == DapExecutionMode::CleanEnvProcess {
                 self.authorize_unconfined_action(&invocation, input.action)?;
@@ -884,6 +885,10 @@ mod tests {
             allowed_program_handles: vec![static_handle(DAP_ADAPTER_PROGRAM_HANDLE)],
             allow_network: true,
         };
+        let debug_control_net_spawn = CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![static_handle(DEBUG_CONTROL_HANDLE)],
+            allow_network: true,
+        };
         let unrelated_net_spawn = CapabilitySpec::ProcessSpawn {
             allowed_program_handles: vec![static_handle("unrelated-tool")],
             allow_network: true,
@@ -893,6 +898,11 @@ mod tests {
             subpath: None,
             max_write_bytes: None,
         };
+        let full_grants = vec![
+            full_spawn.clone(),
+            unrestricted_write.clone(),
+            ws_read.clone(),
+        ];
 
         let tool = DapTool::new(
             DapToolConfig::new(tmp.path())
@@ -903,12 +913,29 @@ mod tests {
         let attach = json!({ "action": "attach", "adapter": "free", "pid": 1234 });
         let unknown_adapter = json!({ "action": "launch", "adapter": "missing", "program": "app" });
 
-        // 1. Denied by check_full_access_granted (sandbox-only, byte-capped, subpath, split spawn).
+        // 1. Denied by empty grants, insufficient full-access grants, or non-adapter handles.
         for args in [&launch, &attach] {
             for grants in [
+                Vec::new(),
                 vec![sandbox_spawn.clone(), ws_read.clone()],
                 vec![full_spawn.clone(), capped_write.clone(), ws_read.clone()],
                 vec![full_spawn.clone(), subpath_write.clone(), ws_read.clone()],
+                vec![
+                    debug_control_net_spawn.clone(),
+                    unrestricted_write.clone(),
+                    ws_read.clone(),
+                ],
+                vec![
+                    sandbox_spawn.clone(),
+                    debug_control_net_spawn.clone(),
+                    unrestricted_write.clone(),
+                    ws_read.clone(),
+                ],
+                vec![
+                    unrelated_net_spawn.clone(),
+                    unrestricted_write.clone(),
+                    ws_read.clone(),
+                ],
                 vec![
                     sandbox_spawn.clone(),
                     unrelated_net_spawn.clone(),
@@ -951,15 +978,7 @@ mod tests {
             );
             let err = layered_tool
                 .execute(
-                    test_invocation(
-                        session,
-                        launch.clone(),
-                        vec![
-                            full_spawn.clone(),
-                            unrestricted_write.clone(),
-                            ws_read.clone(),
-                        ],
-                    ),
+                    test_invocation(session, launch.clone(), full_grants.clone()),
                     test_ctx(),
                 )
                 .await
@@ -980,12 +999,19 @@ mod tests {
             );
             let err = parent_tool
                 .execute(
-                    test_invocation(session, launch.clone(), Vec::new()),
+                    test_invocation(session, launch.clone(), full_grants.clone()),
                     test_ctx(),
                 )
                 .await
                 .expect_err("parent_capabilities must deny unconfined launch");
-            assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err:?}");
+            assert!(
+                matches!(
+                    &err,
+                    SdkError::CapabilityDenied(reason)
+                        if reason.contains("exceed parent session authority")
+                ),
+                "expected authority amplification denial from parent_capabilities, got {err:?}"
+            );
             assert!(parent_tool.authority.lock().await.principals.is_empty());
         }
     }
@@ -1072,5 +1098,120 @@ mod tests {
             .expect("watch classification only needs FsRead");
         assert!(!admitted.flags.process_spawn);
         assert!(!admitted.flags.network_connect);
+    }
+
+    #[test]
+    fn launch_and_attach_require_dap_adapter_handle_not_debug_control() {
+        let scope = ResourceScope::Single(13);
+        let ws_read = CapabilitySpec::FsRead {
+            root_handle: static_handle(WORKSPACE_ROOT_HANDLE),
+            subpath: None,
+            constraints: FsConstraints::default(),
+        };
+        let host_write = CapabilitySpec::FsWrite {
+            root_handle: static_handle(HOST_FILESYSTEM_HANDLE),
+            subpath: None,
+            max_write_bytes: None,
+        };
+        let spawn = |handles: &[&str], allow_network: bool| CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: handles.iter().map(|id| static_handle(id)).collect(),
+            allow_network,
+        };
+
+        // 1. `authorize_debug_action_from_specs` requires `dap-adapter` for launch/attach and
+        //    rejects `debug-control`, unrelated, or empty handles.
+        for action in [DebugAction::Launch, DebugAction::Attach] {
+            let cls = classify_debug_action(action, None);
+            for handles in [&[DEBUG_CONTROL_HANDLE][..], &["unrelated-program"][..], &[]] {
+                for allow_network in [false, true] {
+                    let grants = [spawn(handles, allow_network), ws_read.clone()];
+                    let err = authorize_debug_action_from_specs(&cls, &grants, scope)
+                        .expect_err("launch/attach must reject non-adapter program handle");
+                    assert!(
+                        matches!(
+                            &err,
+                            DapError::CapabilityDenied { reason, .. }
+                                if reason.contains(DAP_ADAPTER_PROGRAM_HANDLE)
+                                    && !reason.contains(DEBUG_CONTROL_HANDLE)
+                        ),
+                        "expected dap-adapter handle error for {action:?} with {handles:?}, got {err:?}"
+                    );
+                }
+            }
+
+            let adapter_only = [spawn(&[DAP_ADAPTER_PROGRAM_HANDLE], false), ws_read.clone()];
+            authorize_debug_action_from_specs(&cls, &adapter_only, scope)
+                .expect("launch/attach admits dap-adapter handle");
+            let both_handles = [
+                spawn(&[DAP_ADAPTER_PROGRAM_HANDLE, DEBUG_CONTROL_HANDLE], false),
+                ws_read.clone(),
+            ];
+            authorize_debug_action_from_specs(&cls, &both_handles, scope)
+                .expect("launch/attach admits combined descriptor handles");
+        }
+
+        // 2. Non-spawning debug-control actions still admit `debug-control` and reject unrelated.
+        for action in [
+            DebugAction::Continue,
+            DebugAction::SetBreakpoint,
+            DebugAction::Evaluate,
+        ] {
+            let cls = classify_debug_action(action, None);
+            let control_only = [spawn(&[DEBUG_CONTROL_HANDLE], false), ws_read.clone()];
+            authorize_debug_action_from_specs(&cls, &control_only, scope)
+                .expect("non-spawning exec action admits debug-control handle");
+            let unrelated = [spawn(&["unrelated-program"], false), ws_read.clone()];
+            let err = authorize_debug_action_from_specs(&cls, &unrelated, scope)
+                .expect_err("non-spawning exec action must reject unrelated handle");
+            assert!(matches!(err, DapError::CapabilityDenied { .. }), "{err:?}");
+        }
+
+        // 3. `check_full_access_granted` fails closed on empty grants and requires `dap-adapter`
+        //    on the network-enabled `ProcessSpawn` spec for launch/attach.
+        for action in [
+            DebugAction::Launch,
+            DebugAction::Attach,
+            DebugAction::Evaluate,
+            DebugAction::Continue,
+            DebugAction::SetBreakpoint,
+        ] {
+            let err = check_full_access_granted(action, &[])
+                .expect_err("empty grant list must fail closed");
+            assert!(matches!(err, DapError::CapabilityDenied { .. }), "{err:?}");
+        }
+
+        for action in [DebugAction::Launch, DebugAction::Attach] {
+            for grants in [
+                vec![spawn(&[DEBUG_CONTROL_HANDLE], true), host_write.clone()],
+                vec![spawn(&["unrelated-program"], true), host_write.clone()],
+                vec![spawn(&[], true), host_write.clone()],
+                vec![
+                    spawn(&[DAP_ADAPTER_PROGRAM_HANDLE], false),
+                    spawn(&[DEBUG_CONTROL_HANDLE], true),
+                    host_write.clone(),
+                ],
+            ] {
+                let err = check_full_access_granted(action, &grants)
+                    .expect_err("launch/attach full-access check must require dap-adapter");
+                assert!(matches!(err, DapError::CapabilityDenied { .. }), "{err:?}");
+            }
+
+            check_full_access_granted(
+                action,
+                &[
+                    spawn(&[DAP_ADAPTER_PROGRAM_HANDLE], true),
+                    host_write.clone(),
+                ],
+            )
+            .expect("launch/attach full-access check admits dap-adapter with network + host write");
+        }
+
+        for action in [DebugAction::Evaluate, DebugAction::Continue] {
+            check_full_access_granted(
+                action,
+                &[spawn(&[DEBUG_CONTROL_HANDLE], true), host_write.clone()],
+            )
+            .expect("running-session action admits debug-control with network + host write");
+        }
     }
 }
