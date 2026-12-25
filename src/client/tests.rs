@@ -1,3 +1,6 @@
+//! Unit tests for [`DapClient`] request framing, cancellation, disconnect, and reverse-request
+//! handling.
+
 use std::{path::Path, time::Duration};
 
 use serde_json::json;
@@ -243,4 +246,103 @@ async fn reverse_run_in_terminal_remains_denied_when_start_debugging_handler_is_
         ),
         "{accepted:?}"
     );
+}
+
+#[test]
+fn parse_announced_port_extracts_standard_adapter_banners_and_rejects_zero() {
+    use super::transport::parse_announced_port;
+
+    assert_eq!(parse_announced_port("Listening on port 4711\n"), Some(4711));
+    assert_eq!(
+        parse_announced_port("Debug server listening at 127.0.0.1:51234\n"),
+        Some(51234)
+    );
+    assert_eq!(
+        parse_announced_port("DAP server listening at: 127.0.0.1:39001\n"),
+        Some(39001)
+    );
+    assert_eq!(parse_announced_port("Listening on port 0\n"), None);
+    assert_eq!(parse_announced_port("no port here\n"), None);
+}
+
+#[tokio::test]
+async fn tcp_stdout_banner_scanner_waits_for_complete_line_on_split_port_digits() {
+    use tokio::io::AsyncWriteExt;
+
+    // Bind a real ephemeral listener and stream its port split across two writes so a torn read
+    // inside the port digits cannot return the truncated prefix.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test listener");
+    let actual_port = listener.local_addr().expect("local addr").port();
+    let port_str = actual_port.to_string();
+    let split_at = port_str.len() / 2;
+    let (prefix_ref, suffix_ref) = port_str.split_at(split_at);
+    let prefix = prefix_ref.to_owned();
+    let suffix = suffix_ref.to_owned();
+
+    let (mut banner_tx, banner_rx) = tokio::io::duplex(256);
+    let write_task = tokio::spawn(async move {
+        let first = format!("Debug server listening at 127.0.0.1:{prefix}");
+        banner_tx
+            .write_all(first.as_bytes())
+            .await
+            .expect("write 1");
+        banner_tx.flush().await.expect("flush 1");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let second = format!("{suffix}\n");
+        banner_tx
+            .write_all(second.as_bytes())
+            .await
+            .expect("write 2");
+        banner_tx.flush().await.expect("flush 2");
+        banner_tx
+    });
+    let accept_task = tokio::spawn(async move { listener.accept().await });
+
+    let process = SupervisedAdapterProcess::ConnectedOnly { unconfined: true };
+    let (_stream, discovered_port, drain_handle) = transport::wait_for_tcp_adapter_and_connect(
+        "127.0.0.1",
+        None,
+        false,
+        Some(banner_rx),
+        &process,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("must discover complete port across split chunks");
+    assert_eq!(discovered_port, actual_port);
+    if let Some(handle) = drain_handle {
+        handle.abort();
+    }
+    let _kept_writer = write_task.await.expect("writer task");
+    let _accepted = accept_task.await.expect("accept task").expect("accept ok");
+}
+
+#[cfg(unix)]
+#[test]
+fn private_unix_socket_directory_enforces_owner_only_mode_and_cleans_up() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let owned = transport::allocate_private_socket_dir().expect("allocate private socket dir");
+    let dir = owned.dir().to_path_buf();
+    let sock = owned.socket_path().to_path_buf();
+
+    assert_ne!(dir, std::env::temp_dir());
+    assert_ne!(dir, Path::new("/tmp"));
+    assert_eq!(sock.parent(), Some(dir.as_path()));
+    assert!(dir.is_dir());
+
+    let meta = std::fs::symlink_metadata(&dir).expect("stat private dir");
+    assert!(!meta.file_type().is_symlink());
+    assert_eq!(
+        meta.permissions().mode() & 0o777,
+        0o700,
+        "private socket directory must be 0700"
+    );
+
+    std::fs::write(&sock, b"").expect("placeholder file");
+    owned.cleanup();
+    assert!(!sock.exists(), "socket file must be cleaned up");
+    assert!(!dir.exists(), "private socket directory must be cleaned up");
 }

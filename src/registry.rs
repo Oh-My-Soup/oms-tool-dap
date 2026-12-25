@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::DapError;
+use crate::{error::DapError, policy::DapWorkspaceRoot};
 
 /// Exact number of built-in default DAP adapters registered by [`DapAdapterRegistry::builtin`].
 pub const BUILTIN_DAP_ADAPTER_COUNT: usize = 14;
@@ -214,6 +214,8 @@ impl DapAdapterRegistry {
     /// Auto-discover and rank adapters for `workspace_root` given an optional workspace-contained
     /// `program` path and optional explicit `language` hint.
     ///
+    /// Uses [`DapWorkspaceRoot`] (backed by `oms_platform_fs_safe::WorkspaceBoundary`) to fail
+    /// closed on invalid roots, `..` traversal, outside-workspace paths, or escaping symlinks.
     /// Root-marker traversal never escapes `workspace_root`.
     pub fn discover(
         &self,
@@ -221,42 +223,52 @@ impl DapAdapterRegistry {
         program: Option<&Path>,
         language: Option<&str>,
     ) -> Vec<AdapterDiscoveryMatch> {
-        let canonical_root = workspace_root
-            .canonicalize()
-            .unwrap_or_else(|_| workspace_root.to_path_buf());
-        let resolved_program = program.map(|prog| {
-            if prog.is_absolute() {
-                prog.to_path_buf()
-            } else {
-                canonical_root.join(prog)
-            }
-        });
-        let program_is_dir = resolved_program.as_deref().is_some_and(Path::is_dir);
-        let program_has_ext = resolved_program
-            .as_deref()
-            .and_then(Path::extension)
-            .is_some();
-
-        let search_start = match resolved_program.as_deref() {
-            Some(prog) if program_is_dir => clamp_inside_root(prog, &canonical_root),
-            Some(prog) => prog.parent().map_or_else(
-                || canonical_root.clone(),
-                |dir| clamp_inside_root(dir, &canonical_root),
-            ),
-            None => canonical_root.clone(),
+        let Ok(workspace) = DapWorkspaceRoot::new(workspace_root) else {
+            return Vec::new();
         };
+        // Verify the workspace root itself is resolvable (rejects symlink loops / unreadable roots).
+        if workspace.resolve_contained(".").is_err() {
+            return Vec::new();
+        }
+        let contained_program = match program {
+            Some(prog) => {
+                let Some(raw) = prog.to_str() else {
+                    return Vec::new();
+                };
+                let Ok(contained) = workspace.resolve_contained(raw) else {
+                    return Vec::new();
+                };
+                Some(contained)
+            }
+            None => None,
+        };
+
+        let resolved_program = contained_program
+            .as_ref()
+            .map(|item| item.absolute.as_path());
+        let program_is_dir = resolved_program.is_some_and(Path::is_dir);
+        let program_has_ext = resolved_program.and_then(Path::extension).is_some();
+
+        let search_rel = match contained_program.as_ref() {
+            Some(contained) if program_is_dir => contained.relative.as_path(),
+            Some(contained) => contained.relative.parent().unwrap_or_else(|| Path::new("")),
+            None => Path::new(""),
+        };
+        let canonical_root = workspace.canonical_root();
 
         let normalized_lang = language.map(normalize_language_alias);
 
         let mut ranked: Vec<(usize, AdapterDiscoveryMatch)> = Vec::new();
         for (registry_idx, adapter) in self.adapters.iter().enumerate() {
-            let matched_extension = resolved_program
-                .as_deref()
-                .is_some_and(|prog| adapter.matches_file_extension(prog));
+            let matched_extension =
+                resolved_program.is_some_and(|prog| adapter.matches_file_extension(prog));
             let matched_language = language.is_some_and(|lang| adapter.supports_language(lang))
                 || normalized_lang.is_some_and(|lang| adapter.supports_language(lang));
-            let (matched_root_dir, matched_root_markers) =
-                find_root_markers_bounded(&search_start, &canonical_root, &adapter.root_markers);
+            let (matched_root_dir, matched_root_markers) = find_root_markers_bounded(
+                search_rel,
+                canonical_root.as_deref(),
+                &adapter.root_markers,
+            );
 
             let is_native_fallback = resolved_program.is_some()
                 && !program_has_ext
@@ -550,43 +562,36 @@ fn normalize_language_alias(language: &str) -> &str {
     }
 }
 
-fn clamp_inside_root(candidate: &Path, canonical_root: &Path) -> PathBuf {
-    let resolved = candidate
-        .canonicalize()
-        .unwrap_or_else(|_| candidate.to_path_buf());
-    if resolved.starts_with(canonical_root) {
-        resolved
-    } else {
-        canonical_root.to_path_buf()
-    }
-}
-
-/// Walk upward from `start_dir` to `canonical_root` (inclusive, bounded) and return the closest
-/// directory matching one or more `markers`.
+/// Walk upward across verified workspace-relative ancestors from `search_rel` to `canonical_root`
+/// (inclusive, bounded) and return the closest existing directory matching one or more `markers`.
+///
+/// Because `search_rel` is produced by [`DapWorkspaceRoot::resolve_contained`], it contains only
+/// normalized relative path components with symlink-verified ancestors, so joining onto
+/// `canonical_root` can never escape the workspace.
 fn find_root_markers_bounded(
-    start_dir: &Path,
-    canonical_root: &Path,
+    search_rel: &Path,
+    canonical_root: Option<&Path>,
     markers: &[String],
 ) -> (Option<PathBuf>, Vec<String>) {
+    let Some(root) = canonical_root else {
+        return (None, Vec::new());
+    };
     if markers.is_empty() {
         return (None, Vec::new());
     }
-    let mut current = start_dir.to_path_buf();
-    for _ in 0..MAX_ANCESTOR_WALK_DEPTH {
-        if !current.starts_with(canonical_root) {
-            break;
+    for rel_dir in search_rel.ancestors().take(MAX_ANCESTOR_WALK_DEPTH) {
+        let current = if rel_dir.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(rel_dir)
+        };
+        if !current.is_dir() {
+            continue;
         }
         let matched = matched_markers_in_dir(&current, markers);
         if !matched.is_empty() {
             return (Some(current), matched);
         }
-        if current == canonical_root {
-            break;
-        }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        current = parent.to_path_buf();
     }
     (None, Vec::new())
 }

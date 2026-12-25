@@ -93,7 +93,7 @@ impl DapSessionManager {
         file: &Path,
         change: impl FnOnce(&mut Vec<DapSourceBreakpoint>) -> Result<(), DapError>,
     ) -> Result<Vec<DapBreakpointRecord>, DapError> {
-        let _one_change = sess.breakpoint_change.lock().await;
+        let _one_change = sess.tree_breakpoint_change.lock().await;
         let mut specs: Vec<DapSourceBreakpoint> = sess
             .source_breakpoints
             .lock()
@@ -241,7 +241,7 @@ impl DapSessionManager {
         sess: &ManagedDapSession,
         change: impl FnOnce(&mut Vec<DapFunctionBreakpointRecord>) -> Result<(), DapError>,
     ) -> Result<Vec<DapFunctionBreakpointRecord>, DapError> {
-        let _one_change = sess.breakpoint_change.lock().await;
+        let _one_change = sess.tree_breakpoint_change.lock().await;
         let mut desired = sess.function_breakpoints.lock().await.clone();
         change(&mut desired)?;
 
@@ -387,7 +387,7 @@ impl DapSessionManager {
         sess: &ManagedDapSession,
         change: impl FnOnce(&mut Vec<DapInstructionBreakpointRecord>) -> Result<(), DapError>,
     ) -> Result<Vec<DapInstructionBreakpointRecord>, DapError> {
-        let _one_change = sess.breakpoint_change.lock().await;
+        let _one_change = sess.tree_breakpoint_change.lock().await;
         let mut desired = sess.instruction_breakpoints.lock().await.clone();
         change(&mut desired)?;
 
@@ -568,7 +568,7 @@ impl DapSessionManager {
         sess: &ManagedDapSession,
         change: impl FnOnce(&mut Vec<DapDataBreakpointRecord>) -> Result<(), DapError>,
     ) -> Result<Vec<DapDataBreakpointRecord>, DapError> {
-        let _one_change = sess.breakpoint_change.lock().await;
+        let _one_change = sess.tree_breakpoint_change.lock().await;
         let mut desired = sess.data_breakpoints.lock().await.clone();
         change(&mut desired)?;
 

@@ -18,6 +18,56 @@ use crate::{
     },
 };
 
+/// Standard DAP lifecycle, breakpoint, memory, execution, and reverse-request commands mediated
+/// by dedicated security-checked [`DapSessionManager`] methods.
+///
+/// Rejected fail-closed by [`DapSessionManager::custom_request`] so callers holding only
+/// `DEBUG_CONTROL_HANDLE` (`ApprovalSeverity::High`) cannot bypass `ApprovalSeverity::Critical`,
+/// `DAP_ADAPTER_PROGRAM_HANDLE`, `DapWorkspaceRoot` containment, `MAX_BREAKPOINTS_PER_SESSION`,
+/// `normalize_write_memory_payload`, or session lifecycle invariants.
+const RESERVED_DAP_COMMANDS: &[&str] = &[
+    // Lifecycle & session setup/teardown
+    "initialize",
+    "configurationDone",
+    "launch",
+    "attach",
+    "restart",
+    "disconnect",
+    "terminate",
+    "terminateThreads",
+    "cancel",
+    // Breakpoint state & workspace containment
+    "setBreakpoints",
+    "setFunctionBreakpoints",
+    "setInstructionBreakpoints",
+    "setExceptionBreakpoints",
+    "dataBreakpointInfo",
+    "setDataBreakpoints",
+    // Memory, variable, and execution mutations
+    "writeMemory",
+    "setVariable",
+    "setExpression",
+    "evaluate",
+    "continue",
+    "next",
+    "stepIn",
+    "stepOut",
+    "stepBack",
+    "reverseContinue",
+    "restartFrame",
+    "goto",
+    "pause",
+    // Reverse requests (must never be initiated via custom_request)
+    "runInTerminal",
+    "startDebugging",
+];
+
+fn is_reserved_dap_command(command: &str) -> bool {
+    RESERVED_DAP_COMMANDS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(command))
+}
+
 impl DapSessionManager {
     /// Read-only `threads` inspection.
     pub async fn threads(
@@ -403,6 +453,14 @@ impl DapSessionManager {
                 "custom_request `command` must not contain whitespace or control characters"
                     .to_owned(),
             ));
+        }
+        if is_reserved_dap_command(trimmed) {
+            return Err(DapError::CapabilityDenied {
+                action: "custom_request".to_owned(),
+                reason: format!(
+                    "DAP command `{trimmed}` is lifecycle/security-controlled and cannot be invoked via `custom_request`; use the dedicated debug action"
+                ),
+            });
         }
 
         let validated_args = match arguments {

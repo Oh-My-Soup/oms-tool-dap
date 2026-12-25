@@ -131,9 +131,12 @@ pub(super) struct ManagedDapSession {
     pub(super) function_breakpoints: Mutex<Vec<DapFunctionBreakpointRecord>>,
     pub(super) instruction_breakpoints: Mutex<Vec<DapInstructionBreakpointRecord>>,
     pub(super) data_breakpoints: Mutex<Vec<DapDataBreakpointRecord>>,
-    /// Held while a breakpoint is changed. A request replaces all breakpoints, so each change has to
-    /// know the result of the one before.
-    pub(super) breakpoint_change: Mutex<()>,
+    /// Tree-wide lock shared by the root session and all of its `startDebugging` descendants,
+    /// serializing breakpoint mutations and peer propagation without lock-order deadlocks.
+    pub(super) tree_breakpoint_change: Arc<Mutex<()>>,
+    /// Set once the session has completed initial breakpoint replay and is ready to receive
+    /// propagated breakpoint updates from tree peers.
+    pub(super) ready_for_breakpoints: AtomicBool,
 }
 
 impl ManagedDapSession {
@@ -544,7 +547,8 @@ impl DapSessionManager {
             function_breakpoints: Mutex::new(Vec::new()),
             instruction_breakpoints: Mutex::new(Vec::new()),
             data_breakpoints: Mutex::new(Vec::new()),
-            breakpoint_change: Mutex::new(()),
+            tree_breakpoint_change: Arc::new(Mutex::new(())),
+            ready_for_breakpoints: AtomicBool::new(true),
         });
 
         // Reserve in `starting_parents` so reverse `startDebugging` during `launch`/`attach`
@@ -579,12 +583,12 @@ impl DapSessionManager {
             self.register_session(&session).await
         };
         if let Err(error) = started.await {
-            self.state
-                .starting_parents
-                .lock()
-                .await
-                .remove(&dap_session_id);
-            session.mark_tearing_down();
+            {
+                let _sessions = self.state.sessions.lock().await;
+                let mut starting = self.state.starting_parents.lock().await;
+                session.mark_tearing_down();
+                starting.remove(&dap_session_id);
+            }
             let orphan_children = session.child_session_ids.lock().await.clone();
             for child_id in orphan_children {
                 drop(
@@ -655,16 +659,14 @@ impl DapSessionManager {
         session: &Arc<ManagedDapSession>,
     ) -> Result<(), DapError> {
         let mut sessions = self.state.sessions.lock().await;
+        let mut starting = self.state.starting_parents.lock().await;
         if sessions.contains_key(&session.dap_session_id) {
             return Err(session_exists(&session.dap_session_id));
         }
         sessions.insert(session.dap_session_id.clone(), Arc::clone(session));
+        starting.remove(&session.dap_session_id);
+        drop(starting);
         drop(sessions);
-        self.state
-            .starting_parents
-            .lock()
-            .await
-            .remove(&session.dap_session_id);
         self.state
             .active_by_owner
             .lock()

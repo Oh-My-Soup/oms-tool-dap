@@ -5,6 +5,8 @@ use std::{path::Path, sync::Arc};
 use oms_confinement::ConfinementPolicy;
 
 use super::{AdapterRuntime, DapExecutionMode, DapSessionManager};
+#[cfg(unix)]
+use crate::client::verify_private_socket_parent_dir;
 use crate::{
     client::{DapClient, DapClientConfig},
     error::DapError,
@@ -74,6 +76,12 @@ impl DapSessionManager {
                 connect_only: true,
                 allow_non_loopback,
             } => {
+                if execution_mode == DapExecutionMode::OsConfined {
+                    return Err(DapError::CapabilityDenied {
+                        action: "connect_dap_tcp".to_owned(),
+                        reason: "connect_only TCP DAP transport connects to an external unsandboxed server and cannot run under OsConfined mode; configure CleanEnvProcess explicitly".to_owned(),
+                    });
+                }
                 let target_port = port.ok_or_else(|| {
                     DapError::InvalidArgument(
                         "TCP `connect_only` transport requires an explicit `port`".to_owned(),
@@ -137,6 +145,12 @@ impl DapSessionManager {
                 path,
                 connect_only: true,
             } => {
+                if execution_mode == DapExecutionMode::OsConfined {
+                    return Err(DapError::CapabilityDenied {
+                        action: "connect_dap_unix_socket".to_owned(),
+                        reason: "connect_only Unix socket DAP transport connects to an external unsandboxed server and cannot run under OsConfined mode; configure CleanEnvProcess explicitly".to_owned(),
+                    });
+                }
                 let socket_path = path.as_deref().ok_or_else(|| {
                     DapError::InvalidArgument(
                         "Unix socket `connect_only` transport requires a `path`".to_owned(),
@@ -165,18 +179,43 @@ impl DapSessionManager {
                 }
                 DapExecutionMode::OsConfined => {
                     let principal = require_confined_principal(principal)?;
-                    let policy = self.build_confinement_policy(
+                    let mut policy = self.build_confinement_policy(
                         adapter_program,
                         cwd,
                         &principal,
                         &client_config,
                     );
+                    let resolved_socket_path = if let Some(explicit_path) = path.as_deref() {
+                        let raw =
+                            explicit_path
+                                .to_str()
+                                .ok_or_else(|| DapError::InvalidPolicy {
+                                    adapter_id: adapter_name.to_owned(),
+                                    reason: "confined Unix socket path must be valid UTF-8"
+                                        .to_owned(),
+                                })?;
+                        let contained = self.state.workspace.resolve_contained_path(raw)?;
+                        let Some(parent) = contained.parent() else {
+                            return Err(DapError::InvalidPolicy {
+                                adapter_id: adapter_name.to_owned(),
+                                reason: format!(
+                                    "confined Unix socket path `{}` has no parent directory",
+                                    contained.display()
+                                ),
+                            });
+                        };
+                        let canon_parent = verify_private_socket_parent_dir(adapter_name, parent)?;
+                        policy = policy.with_read_write_path(canon_parent);
+                        Some(contained)
+                    } else {
+                        None
+                    };
                     DapClient::spawn_unix_socket_confined(
                         adapter_name,
                         principal,
                         policy,
                         adapter_args,
-                        path.clone(),
+                        resolved_socket_path,
                         client_config,
                     )
                     .await?

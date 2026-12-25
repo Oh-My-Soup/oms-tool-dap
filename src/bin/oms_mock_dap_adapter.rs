@@ -970,24 +970,29 @@ fn run_unix_server(socket_path: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     if has_flag("--read-nothing") {
         live_on();
     }
     if let Some(raw_port) = flag_value("--tcp-port").or_else(|| flag_value("--port")) {
-        drop(run_tcp_server(raw_port.parse::<u16>().unwrap_or(0)));
-        return;
+        return match run_tcp_server(raw_port.parse::<u16>().unwrap_or(0)) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::from(1),
+        };
     }
     #[cfg(unix)]
     if let Some(path) = flag_value("--listen")
         .and_then(|raw| raw.strip_prefix("unix:").map(str::to_owned))
         .or_else(|| flag_value("--unix-socket"))
     {
-        drop(run_unix_server(&path));
-        return;
+        return match run_unix_server(&path) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::from(1),
+        };
     }
 
     let stdin = io::stdin();
     let stdout = io::stdout();
     serve_connection(stdin.lock(), stdout.lock());
+    std::process::ExitCode::SUCCESS
 }

@@ -11,22 +11,46 @@ use tokio::sync::Mutex;
 use super::SOCKET_ADAPTER_STDIO;
 #[cfg(unix)]
 use super::transport::{
-    allocate_temp_socket_path, cleanup_owned_socket_path, connect_unix_stream,
-    validate_unix_socket_path, wait_for_unix_adapter_and_connect,
+    OwnedUnixSocket, allocate_private_socket_dir, connect_unix_stream,
+    validate_confined_explicit_socket_path, validate_unix_socket_path,
+    wait_for_unix_adapter_and_connect,
 };
 use super::{
     ChildConnectEndpoint, DEFAULT_SOCKET_READY_TIMEOUT, DapClient, DapClientConfig,
     SupervisedAdapterProcess, TCP_ADAPTER_STDIO,
     transport::{
-        connect_tcp_stream, reserve_loopback_port, substitute_transport_args,
-        validate_dap_tcp_target, wait_for_tcp_adapter_and_connect,
+        connect_tcp_stream, substitute_transport_args, validate_dap_tcp_target,
+        wait_for_tcp_adapter_and_connect,
     },
 };
 use crate::{error::DapError, policy::DapAdapterPrincipal};
 
+/// RAII guard cleaning up a freshly allocated private `0700` Unix socket directory if setup fails
+/// before ownership transfers to [`DapClient`].
+#[cfg(unix)]
+struct OwnedSocketGuard(Option<OwnedUnixSocket>);
+
+#[cfg(unix)]
+impl OwnedSocketGuard {
+    fn take(mut self) -> Option<OwnedUnixSocket> {
+        self.0.take()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnedSocketGuard {
+    fn drop(&mut self) {
+        if let Some(owned) = self.0.take() {
+            owned.cleanup();
+        }
+    }
+}
+
 impl DapClient {
     /// Connect directly to an already-listening DAP TCP server (`127.0.0.1` only by default for
     /// SSRF protection).
+    ///
+    /// If `principal` is provided, verifies both active status and `network_connect` authority.
     pub async fn connect_tcp(
         adapter_name: impl Into<String>,
         host: &str,
@@ -58,6 +82,13 @@ impl DapClient {
     ) -> Result<Self, DapError> {
         if let Some(ref active) = principal {
             active.check_active()?;
+            if !active.granted_caps.flags.network_connect {
+                return Err(DapError::CapabilityDenied {
+                    action: "connect_dap_tcp".to_owned(),
+                    reason: "DAP TCP connection requires `network_connect` capability on principal"
+                        .to_owned(),
+                });
+            }
         }
         let connect_timeout = config.request_timeout.min(DEFAULT_SOCKET_READY_TIMEOUT);
         let stream = connect_tcp_stream(host, port, allow_non_loopback, connect_timeout).await?;
@@ -82,7 +113,11 @@ impl DapClient {
     }
 
     /// Spawn a clean-env DAP adapter that listens on localhost TCP (`127.0.0.1` by default) and
-    /// connect to it once ready. Substitutes `${port}` in `args` when present.
+    /// connect to it once ready.
+    ///
+    /// When `requested_port` is `None`, `${port}` in `args` is substituted with `0` so the kernel
+    /// atomically allocates an ephemeral port without TOCTOU races, and the actual bound port is
+    /// discovered from the adapter's stdout listening banner.
     #[expect(
         clippy::too_many_arguments,
         reason = "transport spawn mirrors spawn_clean_env plus explicit host/port/SSRF controls"
@@ -104,13 +139,8 @@ impl DapClient {
         let _validated =
             validate_dap_tcp_target(host, requested_port.unwrap_or(1), allow_non_loopback)?;
 
-        let needs_port_sub = args.iter().any(|arg| arg.contains("${port}"));
-        let expected_port = match requested_port {
-            Some(port) => Some(port),
-            None if needs_port_sub => Some(reserve_loopback_port().await?),
-            None => None,
-        };
-        let rendered_args = substitute_transport_args(args, expected_port, None);
+        let rendered_args =
+            substitute_transport_args(args, Some(requested_port.unwrap_or(0)), None);
         let program_path = program.as_ref();
         let mut child = spawn_clean_env(
             program_path,
@@ -145,9 +175,10 @@ impl DapClient {
         let ready_timeout = config.request_timeout.min(DEFAULT_SOCKET_READY_TIMEOUT);
         let (stream, resolved_port, drain_handle) = match wait_for_tcp_adapter_and_connect(
             host,
-            expected_port,
+            requested_port,
             allow_non_loopback,
             stdout,
+            &process,
             ready_timeout,
         )
         .await
@@ -185,6 +216,9 @@ impl DapClient {
     /// Spawn an OS-confined DAP adapter that listens on localhost TCP (`127.0.0.1` by default).
     /// Requires `network_connect` on `principal` (enforced fail-closed by
     /// [`DapAdapterPrincipal::validate_confinement_policy`]).
+    ///
+    /// When `requested_port` is `None`, `${port}` in `args` is substituted with `0` for atomic
+    /// kernel port allocation and stdout banner discovery (zero TOCTOU port race).
     #[expect(
         clippy::too_many_arguments,
         reason = "confined TCP spawn mirrors spawn_confined plus explicit host/port/SSRF controls"
@@ -208,13 +242,8 @@ impl DapClient {
         policy = policy.with_allow_network(true);
         principal.validate_confinement_policy(&policy)?;
 
-        let needs_port_sub = args.iter().any(|arg| arg.contains("${port}"));
-        let expected_port = match requested_port {
-            Some(port) => Some(port),
-            None if needs_port_sub => Some(reserve_loopback_port().await?),
-            None => None,
-        };
-        let rendered_args = substitute_transport_args(args, expected_port, None);
+        let rendered_args =
+            substitute_transport_args(args, Some(requested_port.unwrap_or(0)), None);
         let mut child = spawn_confined_with_stdio(&policy, &rendered_args, TCP_ADAPTER_STDIO)?;
         let pid = child.id();
         let stdout = child.take_stdout();
@@ -231,9 +260,10 @@ impl DapClient {
         let ready_timeout = config.request_timeout.min(DEFAULT_SOCKET_READY_TIMEOUT);
         let (stream, resolved_port, drain_handle) = match wait_for_tcp_adapter_and_connect(
             host,
-            expected_port,
+            requested_port,
             allow_non_loopback,
             stdout,
+            &process,
             ready_timeout,
         )
         .await
@@ -269,6 +299,8 @@ impl DapClient {
     }
 
     /// Connect directly to an already-listening Unix domain socket DAP server.
+    ///
+    /// If `principal` is provided, verifies both active status and `network_connect` authority.
     #[cfg(unix)]
     pub async fn connect_unix_socket(
         adapter_name: impl Into<String>,
@@ -289,6 +321,14 @@ impl DapClient {
     ) -> Result<Self, DapError> {
         if let Some(ref active) = principal {
             active.check_active()?;
+            if !active.granted_caps.flags.network_connect {
+                return Err(DapError::CapabilityDenied {
+                    action: "connect_dap_unix_socket".to_owned(),
+                    reason:
+                        "DAP Unix socket connection requires `network_connect` capability on principal"
+                            .to_owned(),
+                });
+            }
         }
         let path = socket_path.as_ref();
         let connect_timeout = config.request_timeout.min(DEFAULT_SOCKET_READY_TIMEOUT);
@@ -311,6 +351,9 @@ impl DapClient {
     /// Spawn a clean-env Unix-socket DAP adapter (e.g. `dlv dap --listen=unix:<path>`) and connect
     /// to it once ready. Substitutes `${socket}` in `args` if present, otherwise appends
     /// `--listen=unix:<path>`.
+    ///
+    /// When `requested_socket_path` is `None`, allocates an unpredictable `0700` private temporary
+    /// directory and removes both socket and directory on disconnect or [`Drop`].
     #[cfg(unix)]
     pub async fn spawn_unix_socket_clean_env(
         adapter_name: impl Into<String>,
@@ -325,12 +368,13 @@ impl DapClient {
             active.check_active()?;
         }
         let adapter_name = adapter_name.into();
-        let (socket_path, owned_socket_path) = if let Some(path) = requested_socket_path {
+        let (socket_path, owned_guard) = if let Some(path) = requested_socket_path {
             validate_unix_socket_path(&path)?;
-            (path, None)
+            (path, OwnedSocketGuard(None))
         } else {
-            let temp = allocate_temp_socket_path(&adapter_name)?;
-            (temp.clone(), Some(temp))
+            let owned = allocate_private_socket_dir()?;
+            let path = owned.socket_path().to_path_buf();
+            (path, OwnedSocketGuard(Some(owned)))
         };
 
         let mut rendered_args = substitute_transport_args(args, None, Some(&socket_path));
@@ -364,28 +408,23 @@ impl DapClient {
                     reason = "best-effort cleanup when principal was concurrently revoked"
                 )]
                 let _ = SupervisedAdapterProcess::CleanEnv(tree_slot).kill().await;
-                if let Some(ref owned) = owned_socket_path {
-                    cleanup_owned_socket_path(owned);
-                }
                 return Err(error);
             }
         }
         let process = SupervisedAdapterProcess::CleanEnv(tree_slot);
         let ready_timeout = config.request_timeout.min(DEFAULT_SOCKET_READY_TIMEOUT);
-        let stream = match wait_for_unix_adapter_and_connect(&socket_path, ready_timeout).await {
-            Ok(connected) => connected,
-            Err(error) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup so failed UDS spawn never orphans the adapter"
-                )]
-                let _ = process.kill().await;
-                if let Some(ref owned) = owned_socket_path {
-                    cleanup_owned_socket_path(owned);
+        let stream =
+            match wait_for_unix_adapter_and_connect(&socket_path, &process, ready_timeout).await {
+                Ok(connected) => connected,
+                Err(error) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup so failed UDS spawn never orphans the adapter"
+                    )]
+                    let _ = process.kill().await;
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         let (reader, writer) = stream.into_split();
         Ok(Self::from_parts(
             adapter_name,
@@ -396,13 +435,19 @@ impl DapClient {
             pid,
             process,
             Some(ChildConnectEndpoint::UnixSocket(socket_path)),
-            owned_socket_path,
+            owned_guard.take(),
             Vec::new(),
         ))
     }
 
     /// Spawn an OS-confined Unix-socket DAP adapter. Enforces `principal.validate_confinement_policy`
-    /// fail-closed (requiring writable socket directory + network authority on the principal).
+    /// fail-closed (requiring writable private `0700` socket directory + network authority on the
+    /// principal).
+    ///
+    /// When `requested_socket_path` is `None`, allocates an unpredictable `0700` private directory
+    /// and grants read-write access ONLY to that single private directory (never `/tmp`). When
+    /// `requested_socket_path` is `Some`, fails closed unless its parent is a verified `0700`
+    /// private directory already explicitly authorized in `policy.read_write_paths`.
     #[cfg(unix)]
     pub async fn spawn_unix_socket_confined(
         adapter_name: impl Into<String>,
@@ -414,18 +459,17 @@ impl DapClient {
     ) -> Result<Self, DapError> {
         principal.check_active()?;
         let adapter_name = adapter_name.into();
-        let (socket_path, owned_socket_path) = if let Some(path) = requested_socket_path {
-            validate_unix_socket_path(&path)?;
-            (path, None)
+        let (socket_path, owned_guard) = if let Some(path) = requested_socket_path {
+            validate_confined_explicit_socket_path(&adapter_name, &path, &policy)?;
+            (path, OwnedSocketGuard(None))
         } else {
-            let temp = allocate_temp_socket_path(&adapter_name)?;
-            (temp.clone(), Some(temp))
+            let owned = allocate_private_socket_dir()?;
+            let path = owned.socket_path().to_path_buf();
+            policy = policy.with_read_write_path(owned.dir());
+            (path, OwnedSocketGuard(Some(owned)))
         };
         if policy.allowed_env.is_empty() {
             policy = policy.with_allowed_env(config.allowed_env.clone());
-        }
-        if let Some(parent) = socket_path.parent() {
-            policy = policy.with_read_write_path(parent);
         }
         policy = policy.with_allow_network(true);
         principal.validate_confinement_policy(&policy)?;
@@ -444,14 +488,13 @@ impl DapClient {
                 reason = "best-effort cleanup when principal was concurrently revoked"
             )]
             let _ = SupervisedAdapterProcess::Confined(child_slot).kill().await;
-            if let Some(ref owned) = owned_socket_path {
-                cleanup_owned_socket_path(owned);
-            }
             return Err(error);
         }
         let process = SupervisedAdapterProcess::Confined(child_slot);
         let ready_timeout = config.request_timeout.min(DEFAULT_SOCKET_READY_TIMEOUT);
-        let stream = match wait_for_unix_adapter_and_connect(&socket_path, ready_timeout).await {
+        let stream = match wait_for_unix_adapter_and_connect(&socket_path, &process, ready_timeout)
+            .await
+        {
             Ok(connected) => connected,
             Err(error) => {
                 #[expect(
@@ -459,9 +502,6 @@ impl DapClient {
                     reason = "best-effort cleanup so failed confined UDS spawn never orphans the adapter"
                 )]
                 let _ = process.kill().await;
-                if let Some(ref owned) = owned_socket_path {
-                    cleanup_owned_socket_path(owned);
-                }
                 return Err(error);
             }
         };
@@ -475,7 +515,7 @@ impl DapClient {
             pid,
             process,
             Some(ChildConnectEndpoint::UnixSocket(socket_path)),
-            owned_socket_path,
+            owned_guard.take(),
             Vec::new(),
         ))
     }

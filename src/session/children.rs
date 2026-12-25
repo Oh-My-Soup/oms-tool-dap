@@ -210,7 +210,8 @@ impl SessionRegistryState {
             function_breakpoints: Mutex::new(Vec::new()),
             instruction_breakpoints: Mutex::new(Vec::new()),
             data_breakpoints: Mutex::new(Vec::new()),
-            breakpoint_change: Mutex::new(()),
+            tree_breakpoint_change: Arc::clone(&root.tree_breakpoint_change),
+            ready_for_breakpoints: AtomicBool::new(false),
         });
 
         // Register the child under the parent before the child handshake so any nested
@@ -365,11 +366,15 @@ impl SessionRegistryState {
     }
 
     /// Best-effort replay of the root session's breakpoints into a newly initialized child session.
+    ///
+    /// Acquires `root.tree_breakpoint_change` so initial replay and subsequent peer propagations
+    /// are strictly serialized without races or deadlocks.
     async fn apply_root_breakpoints_to_child(
         &self,
         root: &ManagedDapSession,
         child: &ManagedDapSession,
     ) {
+        let _tree_lock = root.tree_breakpoint_change.lock().await;
         let source_snapshot: Vec<(PathBuf, Vec<DapBreakpointRecord>)> = root
             .source_breakpoints
             .lock()
@@ -493,9 +498,10 @@ impl SessionRegistryState {
                 }
             }
         }
+        child.ready_for_breakpoints.store(true, Ordering::SeqCst);
     }
 
-    /// Return all other live sessions in the same tree as `origin`.
+    /// Return all other live, initialized sessions in the same tree as `origin`.
     pub(super) async fn live_tree_peers(
         &self,
         origin: &ManagedDapSession,
@@ -506,6 +512,7 @@ impl SessionRegistryState {
             .filter(|candidate| {
                 candidate.root_session_id == origin.root_session_id
                     && candidate.dap_session_id != origin.dap_session_id
+                    && candidate.ready_for_breakpoints.load(Ordering::SeqCst)
                     && !candidate.is_tearing_down()
                     && candidate.client.is_open()
             })
@@ -526,6 +533,7 @@ impl SessionRegistryState {
         // attach new children while tearing down.
         let (target_session, post_order) = {
             let mut sessions = self.sessions.lock().await;
+            let starting = self.starting_parents.lock().await;
             let root_target = sessions.get(session_id).cloned()?;
             let mut visited = BTreeSet::new();
             let mut stack: Vec<(Arc<ManagedDapSession>, bool)> =
@@ -550,9 +558,15 @@ impl SessionRegistryState {
                 }
             }
 
-            // Detach `root_target` from its parent's `child_session_ids` if it is a child session.
+            // Detach `root_target` from its parent's `child_session_ids` if it is a child session,
+            // checking both active `sessions` and in-flight `starting_parents` so a failed
+            // handshake during parent launch never leaves a dangling child ID on the parent.
             if let Some(ref parent_id) = root_target.parent_session_id {
-                if let Some(parent) = sessions.get(parent_id).cloned() {
+                if let Some(parent) = sessions
+                    .get(parent_id)
+                    .or_else(|| starting.get(parent_id))
+                    .cloned()
+                {
                     parent
                         .child_session_ids
                         .lock()

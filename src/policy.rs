@@ -4,6 +4,7 @@
 //! (RFC-0001 v5 §4.3, §4.4 Slot 3, R6, R15, Phase 3).
 
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     process::ExitStatus,
 };
@@ -17,7 +18,9 @@ use oms_kernel::{
     AuthorityLayers, CapFlags, CapabilitySet, KernelError, ResourceScope, admit_capability,
     delegate_capabilities,
 };
-use oms_platform_fs_safe::{WorkspaceBoundary, WorkspacePathError, check_path_text, slash_text};
+use oms_platform_fs_safe::{
+    ContainedPath, WorkspaceBoundary, WorkspacePathError, check_path_text, slash_text,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{error::DapError, types::DapEvaluateContext};
@@ -422,6 +425,101 @@ pub(crate) fn authorize_unconfined_action_with_kernel(
     })
 }
 
+/// Kernel capability set required to launch an OS-confined socket DAP adapter.
+///
+/// Confined TCP requires `network_connect`; confined Unix domain socket additionally requires
+/// `fs_write` for its private `0700` socket directory.
+pub(crate) fn confined_socket_kernel_capability_set(
+    workspace_scope: ResourceScope,
+    needs_network: bool,
+    needs_fs_write: bool,
+) -> CapabilitySet {
+    let mut flags = CapFlags::empty();
+    flags.fs_read = true;
+    flags.process_spawn = true;
+    flags.network_connect = needs_network;
+    flags.fs_write = needs_fs_write;
+    CapabilitySet {
+        flags,
+        resource_scope: workspace_scope,
+        secret_scope: ResourceScope::Empty,
+    }
+}
+
+/// Evaluate `oms_kernel::admit_capability` for starting an OS-confined socket DAP adapter against
+/// `layers`.
+pub(crate) fn authorize_confined_socket_with_kernel(
+    action: DebugAction,
+    needs_network: bool,
+    needs_fs_write: bool,
+    layers: &AuthorityLayers,
+    workspace_scope: ResourceScope,
+) -> Result<CapabilitySet, DapError> {
+    let required =
+        confined_socket_kernel_capability_set(workspace_scope, needs_network, needs_fs_write);
+    let eff = layers.effective();
+    if needs_network && !eff.flags.network_connect {
+        return Err(DapError::CapabilityDenied {
+            action: action.as_str().to_owned(),
+            reason: "confined socket DAP adapter requires `NetworkConnect` capability grant"
+                .to_owned(),
+        });
+    }
+    if needs_fs_write && !eff.flags.fs_write {
+        return Err(DapError::CapabilityDenied {
+            action: action.as_str().to_owned(),
+            reason: "confined Unix socket DAP adapter requires `FsWrite` capability grant"
+                .to_owned(),
+        });
+    }
+    admit_capability(layers, &required).map_err(|_| DapError::CapabilityDenied {
+        action: action.as_str().to_owned(),
+        reason: "requested workspace scope exceeds effective session authority".to_owned(),
+    })
+}
+
+/// Validate that explicit invocation [`CapabilitySpec`] grants authorize an OS-confined socket
+/// DAP adapter (`ProcessSpawn(dap-adapter, allow_network: true)`, plus `FsWrite` for Unix sockets).
+pub(crate) fn authorize_confined_socket_from_specs(
+    action: DebugAction,
+    needs_network: bool,
+    needs_fs_write: bool,
+    granted_specs: &[CapabilitySpec],
+) -> Result<(), DapError> {
+    if needs_network {
+        let has_net_spawn = granted_specs.iter().any(|spec| {
+            matches!(
+                spec,
+                CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles,
+                    allow_network: true,
+                } if authorizes_program_handle_for_action(action, allowed_program_handles)
+            )
+        });
+        if !has_net_spawn {
+            return Err(DapError::CapabilityDenied {
+                action: action.as_str().to_owned(),
+                reason: format!(
+                    "confined socket DAP adapter requires ProcessSpawn(`{DAP_ADAPTER_PROGRAM_HANDLE}`, allow_network=true) grant"
+                ),
+            });
+        }
+    }
+    if needs_fs_write {
+        let has_fs_write = granted_specs
+            .iter()
+            .any(|spec| matches!(spec, CapabilitySpec::FsWrite { .. }));
+        if !has_fs_write {
+            return Err(DapError::CapabilityDenied {
+                action: action.as_str().to_owned(),
+                reason: "confined Unix socket DAP adapter requires an explicit `FsWrite` grant"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate `oms_kernel::admit_capability` for a classified [`DebugAction`] against `layers`.
 ///
 /// Read-only inspection actions (`stack_trace`, `variables`, `evaluate(watch)`, etc.) succeed
@@ -693,15 +791,27 @@ impl DapWorkspaceRoot {
         self.boundary.as_path()
     }
 
+    /// Canonical path of the workspace root (`None` if the directory does not exist yet).
+    /// On Windows, strips the `\\?\` verbatim prefix via [`WorkspaceBoundary`].
+    pub(crate) fn canonical_root(&self) -> Option<Cow<'_, Path>> {
+        self.boundary.canonical_root()
+    }
+
+    /// Resolve a workspace-contained path into both its absolute and workspace-relative forms
+    /// via [`WorkspaceBoundary`], rejecting `..`, `~`, forbidden characters, outside-workspace
+    /// paths, and escaping or dangling symlinks.
+    pub(crate) fn resolve_contained(&self, raw: &str) -> Result<ContainedPath, DapError> {
+        check_path_text(raw)
+            .and_then(|text| self.boundary.resolve(Path::new(text)))
+            .map_err(|error| path_error(error, raw))
+    }
+
     /// Resolve a relative or absolute path (for `launch.program`, `cwd`, or breakpoint `file`)
     /// strictly inside `workspace_root`, rejecting `..`, `~`, NUL bytes, backslashes (except as the
     /// separator on Windows), outside-workspace absolute paths (`/etc/passwd`), and symlinks
     /// (including dangling symlinks) escaping the workspace.
     pub fn resolve_contained_path(&self, raw: &str) -> Result<PathBuf, DapError> {
-        let contained = check_path_text(raw)
-            .and_then(|text| self.boundary.resolve(Path::new(text)))
-            .map_err(|error| path_error(error, raw))?;
-        Ok(contained.absolute)
+        Ok(self.resolve_contained(raw)?.absolute)
     }
 
     /// Workspace-relative form of a path, without looking at the filesystem.

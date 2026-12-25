@@ -1,8 +1,12 @@
+//! Unit tests for [`DapTool`] capability authorization, principal isolation, and adapter handle
+//! enforcement.
+
 use std::path::PathBuf;
 
 use oms_contracts::{BranchId, LogicalCallId, TurnId};
 use oms_kernel::{AuthorityLayers, CapFlags};
 use oms_sdk::{CancelSignal, DenyAllHostCapProxy, ProgressReporter};
+use serde_json::json;
 
 use super::*;
 use crate::policy::classify_debug_action;
@@ -245,50 +249,113 @@ async fn confined_and_unconfined_principals_stay_isolated_within_same_session() 
             .with_parent_capabilities(cap_set(scope, false, false, true), scope),
     );
     let confined = confined_only_tool
-        .adapter_principal_for_session(session, &launch_cls, DapExecutionMode::OsConfined)
+        .adapter_principal_for_session(
+            session,
+            &launch_cls,
+            DapExecutionMode::OsConfined,
+            &DapTransport::Stdio,
+        )
         .await
         .expect("confined principal must succeed");
     assert!(!confined.granted_caps.flags.fs_write);
     assert!(!confined.granted_caps.flags.network_connect);
 
     let err = confined_only_tool
-        .adapter_principal_for_session(session, &launch_cls, DapExecutionMode::CleanEnvProcess)
+        .adapter_principal_for_session(
+            session,
+            &launch_cls,
+            DapExecutionMode::CleanEnvProcess,
+            &DapTransport::Stdio,
+        )
         .await
         .expect_err("unconfined principal must not reuse cached confined principal");
     assert!(
         matches!(err, DapError::AuthorityAmplification { .. }),
         "{err:?}"
     );
+    let tcp_err = confined_only_tool
+        .adapter_principal_for_session(
+            session,
+            &launch_cls,
+            DapExecutionMode::OsConfined,
+            &DapTransport::tcp_spawn_loopback(),
+        )
+        .await
+        .expect_err("confined TCP principal must require network_connect on parent_capabilities");
+    assert!(
+        matches!(tcp_err, DapError::AuthorityAmplification { .. }),
+        "{tcp_err:?}"
+    );
     {
         let authority = confined_only_tool.authority.lock().await;
         let entry = authority
             .principals
             .get(&session)
-            .expect("confined principal cached");
-        assert!(entry.confined.is_some());
+            .expect("confined stdio principal cached");
+        assert!(entry.confined_stdio.is_some());
+        assert!(entry.confined_tcp.is_none());
+        assert!(entry.confined_unix_socket.is_none());
         assert!(entry.unconfined.is_none());
     }
 
-    // Full parent capabilities grant unconfined full flags while keeping a later confined
-    // principal in the SAME session attenuated without fs_write or network_connect.
+    // Full parent capabilities grant each profile exact least-privilege flags and distinct
+    // authorization domains within the SAME session.
     let full_tool = DapTool::new(
         DapToolConfig::new(tmp.path())
             .with_parent_capabilities(cap_set(scope, true, true, true), scope),
     );
     let unconfined = full_tool
-        .adapter_principal_for_session(session, &launch_cls, DapExecutionMode::CleanEnvProcess)
+        .adapter_principal_for_session(
+            session,
+            &launch_cls,
+            DapExecutionMode::CleanEnvProcess,
+            &DapTransport::Stdio,
+        )
         .await
         .expect("unconfined principal must succeed");
     assert!(unconfined.granted_caps.flags.fs_write);
     assert!(unconfined.granted_caps.flags.network_connect);
 
     let confined_after = full_tool
-        .adapter_principal_for_session(session, &launch_cls, DapExecutionMode::OsConfined)
+        .adapter_principal_for_session(
+            session,
+            &launch_cls,
+            DapExecutionMode::OsConfined,
+            &DapTransport::Stdio,
+        )
         .await
-        .expect("confined principal after unconfined must succeed");
+        .expect("confined stdio principal after unconfined must succeed");
     assert!(!confined_after.granted_caps.flags.fs_write);
     assert!(!confined_after.granted_caps.flags.network_connect);
     assert_ne!(unconfined.auth_domain, confined_after.auth_domain);
+
+    let confined_tcp = full_tool
+        .adapter_principal_for_session(
+            session,
+            &launch_cls,
+            DapExecutionMode::OsConfined,
+            &DapTransport::tcp_spawn_loopback(),
+        )
+        .await
+        .expect("confined TCP principal must succeed");
+    assert!(confined_tcp.granted_caps.flags.network_connect);
+    assert!(!confined_tcp.granted_caps.flags.fs_write);
+    assert_ne!(confined_tcp.auth_domain, confined_after.auth_domain);
+    assert_ne!(confined_tcp.auth_domain, unconfined.auth_domain);
+
+    let confined_uds = full_tool
+        .adapter_principal_for_session(
+            session,
+            &launch_cls,
+            DapExecutionMode::OsConfined,
+            &DapTransport::unix_socket_spawn(None),
+        )
+        .await
+        .expect("confined UDS principal must succeed");
+    assert!(confined_uds.granted_caps.flags.network_connect);
+    assert!(confined_uds.granted_caps.flags.fs_write);
+    assert_ne!(confined_uds.auth_domain, confined_tcp.auth_domain);
+    assert_ne!(confined_uds.auth_domain, unconfined.auth_domain);
 }
 
 #[test]
@@ -428,4 +495,202 @@ fn launch_and_attach_require_dap_adapter_handle_not_debug_control() {
         )
         .expect("running-session action admits debug-control with network + host write");
     }
+}
+
+#[tokio::test]
+async fn escaping_program_path_fails_before_discovery_or_principal_mutation() {
+    let outer = tempfile::tempdir().expect("outer tempdir");
+    let outside = outer.path().join("outside");
+    let workspace = outer.path().join("workspace");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::create_dir_all(workspace.join("existing_subdir")).expect("existing_subdir");
+    std::fs::write(outside.join("Cargo.toml"), "[package]\n").expect("outside Cargo.toml");
+
+    let tool = DapTool::new(
+        DapToolConfig::new(&workspace)
+            .with_adapter(dummy_adapter("codelldb", DapExecutionMode::OsConfined))
+            .with_adapter(dummy_adapter("debugpy", DapExecutionMode::OsConfined)),
+    );
+    let session = SessionId::new(303);
+    let grants = tool.descriptor().required_capabilities;
+    let escaping = json!({
+        "action": "launch",
+        "program": "existing_subdir/../../outside/nonexistent/app.py"
+    });
+
+    let err = tool
+        .execute(test_invocation(session, escaping, grants), test_ctx())
+        .await
+        .expect_err("escaping program must fail closed");
+    assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err:?}");
+    assert!(
+        tool.authority.lock().await.principals.is_empty(),
+        "escaping program must not mutate session principals"
+    );
+}
+
+#[tokio::test]
+async fn connect_only_transports_fail_closed_in_confined_mode() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session = SessionId::new(304);
+    let tcp_tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter(dummy_adapter("remote", DapExecutionMode::OsConfined))
+            .with_adapter_transport("remote", DapTransport::tcp_connect_loopback(4711)),
+    );
+    let launch = json!({ "action": "launch", "adapter": "remote", "program": "app" });
+
+    let cap_err = tcp_tool
+        .invocation_capabilities(&launch)
+        .expect_err("connect_only TCP under OsConfined must fail invocation_capabilities");
+    assert!(
+        matches!(cap_err, SdkError::CapabilityDenied(_)),
+        "{cap_err:?}"
+    );
+
+    let exec_err = tcp_tool
+        .execute(
+            test_invocation(session, launch, tcp_tool.descriptor().required_capabilities),
+            test_ctx(),
+        )
+        .await
+        .expect_err("connect_only TCP under OsConfined must fail execute");
+    assert!(
+        matches!(exec_err, SdkError::CapabilityDenied(_)),
+        "{exec_err:?}"
+    );
+    assert!(tcp_tool.authority.lock().await.principals.is_empty());
+
+    #[cfg(unix)]
+    {
+        let uds_tool = DapTool::new(
+            DapToolConfig::new(tmp.path())
+                .with_adapter(dummy_adapter("uds-remote", DapExecutionMode::OsConfined))
+                .with_adapter_transport(
+                    "uds-remote",
+                    DapTransport::unix_socket_connect(tmp.path().join("ext.sock")),
+                ),
+        );
+        let uds_launch = json!({ "action": "launch", "adapter": "uds-remote", "program": "app" });
+        let uds_cap_err = uds_tool
+            .invocation_capabilities(&uds_launch)
+            .expect_err("connect_only UDS under OsConfined must fail invocation_capabilities");
+        assert!(
+            matches!(uds_cap_err, SdkError::CapabilityDenied(_)),
+            "{uds_cap_err:?}"
+        );
+        let uds_exec_err = uds_tool
+            .execute(
+                test_invocation(
+                    session,
+                    uds_launch,
+                    uds_tool.descriptor().required_capabilities,
+                ),
+                test_ctx(),
+            )
+            .await
+            .expect_err("connect_only UDS under OsConfined must fail execute");
+        assert!(
+            matches!(uds_exec_err, SdkError::CapabilityDenied(_)),
+            "{uds_exec_err:?}"
+        );
+        assert!(uds_tool.authority.lock().await.principals.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn confined_socket_transports_enforce_network_and_write_authority_grants() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scope = ResourceScope::Single(19);
+    let session = SessionId::new(305);
+
+    let ws_read = CapabilitySpec::FsRead {
+        root_handle: static_handle(WORKSPACE_ROOT_HANDLE),
+        subpath: None,
+        constraints: FsConstraints::default(),
+    };
+    let no_net_spawn = CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![static_handle(DAP_ADAPTER_PROGRAM_HANDLE)],
+        allow_network: false,
+    };
+    let net_spawn = CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![static_handle(DAP_ADAPTER_PROGRAM_HANDLE)],
+        allow_network: true,
+    };
+
+    // Confined TCP tool advertises `allow_network: true` without unconfined host filesystem write.
+    let tcp_tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter(dummy_adapter("tcp-sandbox", DapExecutionMode::OsConfined))
+            .with_adapter_transport("tcp-sandbox", DapTransport::tcp_spawn_loopback())
+            .with_authority_layers(layers_with(cap_set(scope, false, false, false)), scope),
+    );
+    let desc_caps = tcp_tool.descriptor().required_capabilities;
+    assert!(desc_caps.iter().any(|cap| matches!(
+        cap,
+        CapabilitySpec::ProcessSpawn {
+            allow_network: true,
+            ..
+        }
+    )));
+    assert!(!desc_caps.iter().any(|cap| matches!(
+        cap,
+        CapabilitySpec::FsWrite { root_handle, .. }
+            if root_handle.as_str() == HOST_FILESYSTEM_HANDLE
+    )));
+
+    let launch_tcp = json!({ "action": "launch", "adapter": "tcp-sandbox", "program": "app" });
+    // Denied by authority_layers lacking `network_connect`.
+    let err = tcp_tool
+        .execute(
+            test_invocation(
+                session,
+                launch_tcp.clone(),
+                vec![net_spawn.clone(), ws_read.clone()],
+            ),
+            test_ctx(),
+        )
+        .await
+        .expect_err("confined TCP must deny when authority_layers lack network_connect");
+    assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err:?}");
+    assert!(tcp_tool.authority.lock().await.principals.is_empty());
+
+    // Denied by invocation grants lacking `allow_network: true`.
+    let grants_tcp_tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter(dummy_adapter("tcp-sandbox", DapExecutionMode::OsConfined))
+            .with_adapter_transport("tcp-sandbox", DapTransport::tcp_spawn_loopback())
+            .with_require_invocation_grants(true),
+    );
+    let err = grants_tcp_tool
+        .execute(
+            test_invocation(
+                session,
+                launch_tcp,
+                vec![no_net_spawn.clone(), ws_read.clone()],
+            ),
+            test_ctx(),
+        )
+        .await
+        .expect_err("confined TCP must deny when invocation grants lack allow_network");
+    assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err:?}");
+    assert!(grants_tcp_tool.authority.lock().await.principals.is_empty());
+
+    // Confined UDS requires BOTH `network_connect` and `fs_write`.
+    let uds_tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter(dummy_adapter("uds-sandbox", DapExecutionMode::OsConfined))
+            .with_adapter_transport("uds-sandbox", DapTransport::unix_socket_spawn(None))
+            .with_require_invocation_grants(true),
+    );
+    let launch_uds = json!({ "action": "launch", "adapter": "uds-sandbox", "program": "app" });
+    let err = uds_tool
+        .execute(
+            test_invocation(session, launch_uds, vec![net_spawn, ws_read]),
+            test_ctx(),
+        )
+        .await
+        .expect_err("confined UDS must deny when invocation grants lack FsWrite");
+    assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err:?}");
+    assert!(uds_tool.authority.lock().await.principals.is_empty());
 }

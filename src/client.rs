@@ -12,10 +12,12 @@ mod socket_client;
 mod tests;
 mod transport;
 
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{
     ffi::OsStr,
     io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -35,9 +37,11 @@ use tokio::{io::AsyncRead, sync::Mutex, task::AbortHandle};
 use self::connection::{BoxAsyncWrite, Connection, ConnectionFault, PendingAnswer};
 pub(crate) use self::connection::{ReverseRequestFuture, StartDebuggingHandler};
 #[cfg(unix)]
-use self::transport::cleanup_owned_socket_path;
+use self::transport::OwnedUnixSocket;
 #[cfg(unix)]
 pub use self::transport::validate_unix_socket_path;
+#[cfg(unix)]
+pub(crate) use self::transport::verify_private_socket_parent_dir;
 pub use self::{
     runtime_state::LiveDapRuntimeState,
     transport::{DEFAULT_SOCKET_READY_TIMEOUT, validate_dap_tcp_target},
@@ -134,7 +138,7 @@ pub(crate) enum ChildConnectEndpoint {
 /// The adapter process. The principal shares the slot to kill it on revocation. Dropping a child
 /// kills its process tree.
 #[derive(Clone)]
-enum SupervisedAdapterProcess {
+pub(super) enum SupervisedAdapterProcess {
     Confined(ChildSlot),
     CleanEnv(TreeSlot),
     ConnectedOnly {
@@ -145,6 +149,29 @@ enum SupervisedAdapterProcess {
 }
 
 impl SupervisedAdapterProcess {
+    /// Non-blocking check whether the supervised adapter subprocess has already exited.
+    pub(super) async fn try_wait_exited(&self) -> Option<String> {
+        match self {
+            Self::Confined(slot) => {
+                let mut guard = slot.lock().await;
+                guard
+                    .as_mut()
+                    .and_then(|child| child.try_wait().ok().flatten())
+                    .map(|status| format!("exited with {status}"))
+            }
+            Self::CleanEnv(slot) => {
+                let mut guard = slot.lock().await;
+                guard
+                    .as_mut()
+                    .and_then(|tree| tree.try_wait().ok().flatten())
+                    .map(|status| format!("exited with {status}"))
+            }
+            Self::ConnectedOnly { .. } => None,
+            #[cfg(test)]
+            Self::FailingKill => None,
+        }
+    }
+
     /// The lock of the slot is held until the adapter is gone, so that a revocation at the same time
     /// does not report the end too early. If the kill fails, the child stays in the slot, and a
     /// revocation or the drop of the client tries again.
@@ -186,7 +213,7 @@ pub struct DapClient {
     process: SupervisedAdapterProcess,
     child_endpoint: Option<ChildConnectEndpoint>,
     #[cfg(unix)]
-    owned_socket_path: Option<PathBuf>,
+    owned_socket: Option<OwnedUnixSocket>,
     aux_tasks: Vec<AbortHandle>,
     /// Runs [`Connection::run`], and kills the adapter after that.
     connection_task: AbortHandle,
@@ -313,8 +340,8 @@ impl DapClient {
         pid: Option<u32>,
         process: SupervisedAdapterProcess,
         child_endpoint: Option<ChildConnectEndpoint>,
-        #[cfg(unix)] owned_socket_path: Option<PathBuf>,
-        #[cfg(not(unix))] _owned_socket_path: Option<PathBuf>,
+        #[cfg(unix)] owned_socket: Option<OwnedUnixSocket>,
+        #[cfg(not(unix))] _owned_socket: Option<()>,
         aux_tasks: Vec<AbortHandle>,
     ) -> Self
     where
@@ -352,7 +379,7 @@ impl DapClient {
             process,
             child_endpoint,
             #[cfg(unix)]
-            owned_socket_path,
+            owned_socket,
             aux_tasks,
             connection_task,
         }
@@ -609,8 +636,8 @@ impl DapClient {
         }
         let killed = self.process.kill().await;
         #[cfg(unix)]
-        if let Some(ref owned) = self.owned_socket_path {
-            cleanup_owned_socket_path(owned);
+        if let Some(ref owned) = self.owned_socket {
+            owned.cleanup();
         }
         self.connection
             .end(ConnectionFault::Closed(
@@ -652,8 +679,8 @@ impl Drop for DapClient {
         }
         self.connection_task.abort();
         #[cfg(unix)]
-        if let Some(ref owned) = self.owned_socket_path {
-            cleanup_owned_socket_path(owned);
+        if let Some(ref owned) = self.owned_socket {
+            owned.cleanup();
         }
     }
 }

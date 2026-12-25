@@ -12,7 +12,6 @@ mod tests;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     process::ExitStatus,
     sync::Arc,
 };
@@ -26,52 +25,90 @@ use oms_contracts::{
 };
 use oms_kernel::{CapabilitySet, ResourceScope};
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::Mutex;
 
 pub use self::config::{DapToolConfig, DebugAdapter};
-use self::{actions::AuthorizedAdapterLaunch, input::DapToolInput};
+use self::{
+    actions::AuthorizedAdapterLaunch,
+    input::{DapToolInput, debug_tool_input_schema},
+};
 use crate::{
     client::DapClientConfig,
     error::DapError,
     policy::{
         DAP_ADAPTER_PROGRAM_HANDLE, DEBUG_CONTROL_HANDLE, DapAdapterPrincipal, DapWorkspaceRoot,
         DebugAction, DebugActionClassification, WORKSPACE_ROOT_HANDLE,
+        authorize_confined_socket_from_specs, authorize_confined_socket_with_kernel,
         authorize_debug_action_from_specs, authorize_debug_action_with_kernel,
         authorize_unconfined_action_with_kernel, authorizes_program_handle_for_action,
-        unconfined_kernel_capability_set,
+        confined_socket_kernel_capability_set, unconfined_kernel_capability_set,
     },
     session::{DapExecutionMode, DapSessionManager},
+    types::DapTransport,
 };
 
 /// Canonical tool identifier advertised by [`DapTool`].
 pub const DAP_TOOL_ID: &str = "debug";
 
-/// Principals of one OMS session, kept separate by execution mode so confined adapters never
-/// inherit unconfined capabilities and unconfined launches always attenuate full-access authority.
+/// Capability isolation profile for an adapter principal within one OMS session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrincipalProfile {
+    ConfinedStdio,
+    ConfinedTcp,
+    ConfinedUnixSocket,
+    Unconfined,
+}
+
+impl PrincipalProfile {
+    const fn for_launch(execution_mode: DapExecutionMode, transport: &DapTransport) -> Self {
+        match execution_mode {
+            DapExecutionMode::CleanEnvProcess => Self::Unconfined,
+            DapExecutionMode::OsConfined => match transport {
+                DapTransport::Stdio => Self::ConfinedStdio,
+                DapTransport::Tcp { .. } => Self::ConfinedTcp,
+                DapTransport::UnixSocket { .. } => Self::ConfinedUnixSocket,
+            },
+        }
+    }
+}
+
+/// Principals of one OMS session, kept separate by confinement and transport profile so stdio
+/// confined adapters never inherit socket/write rights, confined adapters never inherit
+/// unconfined capabilities, and revocation kills every adapter started for the session.
 #[derive(Default)]
 struct SessionPrincipals {
-    confined: Option<Arc<DapAdapterPrincipal>>,
+    confined_stdio: Option<Arc<DapAdapterPrincipal>>,
+    confined_tcp: Option<Arc<DapAdapterPrincipal>>,
+    confined_unix_socket: Option<Arc<DapAdapterPrincipal>>,
     unconfined: Option<Arc<DapAdapterPrincipal>>,
 }
 
 impl SessionPrincipals {
-    fn slot(&self, mode: DapExecutionMode) -> Option<&Arc<DapAdapterPrincipal>> {
-        match mode {
-            DapExecutionMode::OsConfined => self.confined.as_ref(),
-            DapExecutionMode::CleanEnvProcess => self.unconfined.as_ref(),
+    fn slot(&self, profile: PrincipalProfile) -> Option<&Arc<DapAdapterPrincipal>> {
+        match profile {
+            PrincipalProfile::ConfinedStdio => self.confined_stdio.as_ref(),
+            PrincipalProfile::ConfinedTcp => self.confined_tcp.as_ref(),
+            PrincipalProfile::ConfinedUnixSocket => self.confined_unix_socket.as_ref(),
+            PrincipalProfile::Unconfined => self.unconfined.as_ref(),
         }
     }
 
-    fn slot_mut(&mut self, mode: DapExecutionMode) -> &mut Option<Arc<DapAdapterPrincipal>> {
-        match mode {
-            DapExecutionMode::OsConfined => &mut self.confined,
-            DapExecutionMode::CleanEnvProcess => &mut self.unconfined,
+    fn slot_mut(&mut self, profile: PrincipalProfile) -> &mut Option<Arc<DapAdapterPrincipal>> {
+        match profile {
+            PrincipalProfile::ConfinedStdio => &mut self.confined_stdio,
+            PrincipalProfile::ConfinedTcp => &mut self.confined_tcp,
+            PrincipalProfile::ConfinedUnixSocket => &mut self.confined_unix_socket,
+            PrincipalProfile::Unconfined => &mut self.unconfined,
         }
     }
 
     fn all(&self) -> impl Iterator<Item = &Arc<DapAdapterPrincipal>> {
-        self.confined.iter().chain(self.unconfined.iter())
+        self.confined_stdio
+            .iter()
+            .chain(self.confined_tcp.iter())
+            .chain(self.confined_unix_socket.iter())
+            .chain(self.unconfined.iter())
     }
 }
 
@@ -267,15 +304,52 @@ impl DapTool {
         check_full_access_granted(action, &invocation.granted_capabilities)
     }
 
-    /// Return the session's principal for `execution_mode`, attenuating a new one if needed.
+    /// Enforce kernel-layer and invocation-grant requirements for OS-confined socket adapters
+    /// (TCP requires `network_connect`; Unix socket additionally requires `fs_write`).
+    fn authorize_confined_transport(
+        &self,
+        invocation: &ToolInvocation,
+        action: DebugAction,
+        transport: &DapTransport,
+    ) -> Result<(), DapError> {
+        let needs_network = !matches!(transport, DapTransport::Stdio);
+        let needs_fs_write = matches!(transport, DapTransport::UnixSocket { .. });
+        if !needs_network && !needs_fs_write {
+            return Ok(());
+        }
+        if let Some(ref layers) = self.config.authority_layers {
+            authorize_confined_socket_with_kernel(
+                action,
+                needs_network,
+                needs_fs_write,
+                layers,
+                self.config.workspace_scope,
+            )?;
+        }
+        if self.config.require_invocation_grants || !invocation.granted_capabilities.is_empty() {
+            authorize_confined_socket_from_specs(
+                action,
+                needs_network,
+                needs_fs_write,
+                &invocation.granted_capabilities,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Return the session's principal for `(execution_mode, transport)`, attenuating a new one if
+    /// needed.
     ///
-    /// Called only after all action, adapter, and unconfined-access authorization checks succeed.
+    /// Called only after all action, adapter, transport, path, and unconfined-access authorization
+    /// checks succeed.
     async fn adapter_principal_for_session(
         &self,
         session_id: SessionId,
         classification: &DebugActionClassification,
         execution_mode: DapExecutionMode,
+        transport: &DapTransport,
     ) -> Result<Arc<DapAdapterPrincipal>, DapError> {
+        let profile = PrincipalProfile::for_launch(execution_mode, transport);
         let mut authority = self.authority.lock().await;
         if authority.revoked.contains(&session_id) {
             return Err(DapError::Revoked {
@@ -286,16 +360,22 @@ impl DapTool {
         if let Some(principal) = authority
             .principals
             .get(&session_id)
-            .and_then(|entry| entry.slot(execution_mode))
+            .and_then(|entry| entry.slot(profile))
         {
             return Ok(Arc::clone(principal));
         }
 
-        let requested_adapter_caps = match execution_mode {
-            DapExecutionMode::OsConfined => {
+        let requested_adapter_caps = match profile {
+            PrincipalProfile::ConfinedStdio => {
                 classification.required_kernel_capability_set(self.config.workspace_scope)
             }
-            DapExecutionMode::CleanEnvProcess => {
+            PrincipalProfile::ConfinedTcp => {
+                confined_socket_kernel_capability_set(self.config.workspace_scope, true, false)
+            }
+            PrincipalProfile::ConfinedUnixSocket => {
+                confined_socket_kernel_capability_set(self.config.workspace_scope, true, true)
+            }
+            PrincipalProfile::Unconfined => {
                 unconfined_kernel_capability_set(self.config.workspace_scope)
             }
         };
@@ -308,9 +388,13 @@ impl DapTool {
                 secret_scope: ResourceScope::Empty,
             }
         });
-        let domain_name = match execution_mode {
-            DapExecutionMode::OsConfined => format!("oms-tool-dap-s{}", session_id.as_u64()),
-            DapExecutionMode::CleanEnvProcess => {
+        let domain_name = match profile {
+            PrincipalProfile::ConfinedStdio => format!("oms-tool-dap-s{}", session_id.as_u64()),
+            PrincipalProfile::ConfinedTcp => format!("oms-tool-dap-tcp-s{}", session_id.as_u64()),
+            PrincipalProfile::ConfinedUnixSocket => {
+                format!("oms-tool-dap-uds-s{}", session_id.as_u64())
+            }
+            PrincipalProfile::Unconfined => {
                 format!("oms-tool-dap-unconfined-s{}", session_id.as_u64())
             }
         };
@@ -327,7 +411,7 @@ impl DapTool {
             .principals
             .entry(session_id)
             .or_default()
-            .slot_mut(execution_mode) = Some(Arc::clone(&principal));
+            .slot_mut(profile) = Some(Arc::clone(&principal));
         Ok(principal)
     }
 }
@@ -347,16 +431,19 @@ impl DapToolConfig {
                         .iter()
                         .find(|adapter| canonical.matches_name(&adapter.name))
                 }),
-            None => input
-                .program
-                .as_deref()
-                .and_then(|program| {
+            None => match input.program.as_deref() {
+                Some(raw_program) => {
+                    // Fail closed via `DapWorkspaceRoot` BEFORE invoking registry auto-discovery
+                    // so raw `..` or escaping paths can never probe outside `workspace_dir`.
+                    let workspace = DapWorkspaceRoot::new(&self.workspace_dir)?;
+                    let resolved_program = workspace.resolve_contained_path(raw_program)?;
+                    let resolved_text = resolved_program.to_string_lossy();
                     adapters
                         .iter()
-                        .find(|adapter| adapter.handles(program))
+                        .find(|adapter| adapter.handles(&resolved_text))
                         .or_else(|| {
                             self.adapter_registry
-                                .discover(&self.workspace_dir, Some(Path::new(program)), None)
+                                .discover(&self.workspace_dir, Some(&resolved_program), None)
                                 .into_iter()
                                 .find_map(|discovered| {
                                     adapters.iter().find(|adapter| {
@@ -364,8 +451,10 @@ impl DapToolConfig {
                                     })
                                 })
                         })
-                })
-                .or_else(|| adapters.iter().find(|adapter| adapter.languages.is_empty())),
+                        .or_else(|| adapters.iter().find(|adapter| adapter.languages.is_empty()))
+                }
+                None => adapters.iter().find(|adapter| adapter.languages.is_empty()),
+            },
         };
         if let Some(adapter) = chosen {
             return Ok(adapter.clone());
@@ -400,13 +489,22 @@ impl DapToolConfig {
     }
 
     /// The adapter for a `launch` or `attach`. A sandboxed one is refused on Windows before the user
-    /// is asked, because the sandbox there cannot give a program access to the workspace.
+    /// is asked, because the sandbox there cannot give a program access to the workspace. A
+    /// `connect_only` socket transport is also refused in `OsConfined` mode because an external
+    /// server cannot be placed inside an OS sandbox.
     fn adapter_to_start(&self, input: &DapToolInput) -> Result<DebugAdapter, DapError> {
         let adapter = self.select_adapter(input)?;
         if cfg!(windows) && adapter.execution_mode == DapExecutionMode::OsConfined {
             return Err(DapError::CapabilityDenied {
                 action: "spawn_dap_adapter".to_owned(),
                 reason: "Windows cannot run a debug adapter in a sandbox. Only the user can start this one without it, with `confined = false` for the adapter in the user config.toml, or with `--unconfined` for the standalone program".to_owned(),
+            });
+        }
+        let transport = self.transport_for_adapter(&adapter.name);
+        if adapter.execution_mode == DapExecutionMode::OsConfined && transport.is_connect_only() {
+            return Err(DapError::CapabilityDenied {
+                action: "spawn_dap_adapter".to_owned(),
+                reason: "connect_only socket transport connects to an external unsandboxed DAP server and cannot run under OsConfined mode; configure CleanEnvProcess explicitly".to_owned(),
             });
         }
         Ok(adapter)
@@ -487,118 +585,12 @@ fn static_handle(id: &str) -> ResourceHandleId {
     ResourceHandleId::new(id).expect("static handle valid")
 }
 
-fn debug_tool_input_schema() -> Value {
-    let mut properties = serde_json::Map::new();
-    let entries: [(&str, Value); 39] = [
-        (
-            "action",
-            json!({
-                "type": "string",
-                "enum": [
-                    "sessions",
-                    "threads",
-                    "stack_trace",
-                    "scopes",
-                    "variables",
-                    "disassemble",
-                    "read_memory",
-                    "loaded_sources",
-                    "modules",
-                    "output",
-                    "launch",
-                    "attach",
-                    "set_breakpoint",
-                    "remove_breakpoint",
-                    "set_function_breakpoint",
-                    "remove_function_breakpoint",
-                    "set_instruction_breakpoint",
-                    "remove_instruction_breakpoint",
-                    "data_breakpoint_info",
-                    "set_data_breakpoint",
-                    "remove_data_breakpoint",
-                    "continue",
-                    "step_over",
-                    "step_in",
-                    "step_out",
-                    "pause",
-                    "evaluate",
-                    "write_memory",
-                    "custom_request",
-                    "disconnect",
-                    "terminate"
-                ],
-                "description": "DAP debug action to execute."
-            }),
-        ),
-        ("session_id", json!({ "type": "string" })),
-        (
-            "adapter",
-            json!({
-                "type": "string",
-                "description": "Name of the debug adapter for `launch` or `attach`. By default chosen from the file extension of `program`."
-            }),
-        ),
-        ("program", json!({ "type": "string" })),
-        (
-            "args",
-            json!({ "type": "array", "items": { "type": "string" } }),
-        ),
-        ("cwd", json!({ "type": "string" })),
-        ("stop_on_entry", json!({ "type": "boolean" })),
-        ("file", json!({ "type": "string" })),
-        ("line", json!({ "type": "integer", "minimum": 1 })),
-        ("function", json!({ "type": "string" })),
-        ("name", json!({ "type": "string" })),
-        ("condition", json!({ "type": "string" })),
-        ("hit_condition", json!({ "type": "string" })),
-        ("instruction_reference", json!({ "type": "string" })),
-        ("data_id", json!({ "type": "string" })),
-        (
-            "access_type",
-            json!({ "type": "string", "enum": ["read", "write", "readWrite"] }),
-        ),
-        ("offset", json!({ "type": "integer" })),
-        ("instruction_offset", json!({ "type": "integer" })),
-        (
-            "instruction_count",
-            json!({ "type": "integer", "minimum": 1 }),
-        ),
-        ("resolve_symbols", json!({ "type": "boolean" })),
-        ("memory_reference", json!({ "type": "string" })),
-        ("count", json!({ "type": "integer", "minimum": 1 })),
-        ("data", json!({ "type": "string" })),
-        ("allow_partial", json!({ "type": "boolean" })),
-        ("expression", json!({ "type": "string" })),
-        (
-            "context",
-            json!({ "type": "string", "enum": ["watch", "repl", "hover", "variables", "clipboard"] }),
-        ),
-        ("thread_id", json!({ "type": "integer", "minimum": 1 })),
-        ("frame_id", json!({ "type": "integer", "minimum": 0 })),
-        ("scope_id", json!({ "type": "integer", "minimum": 0 })),
-        ("variable_ref", json!({ "type": "integer", "minimum": 0 })),
-        ("levels", json!({ "type": "integer", "minimum": 1 })),
-        ("pid", json!({ "type": "integer", "minimum": 1 })),
-        (
-            "port",
-            json!({ "type": "integer", "minimum": 1, "maximum": 65535 }),
-        ),
-        ("host", json!({ "type": "string" })),
-        ("start_module", json!({ "type": "integer", "minimum": 0 })),
-        ("module_count", json!({ "type": "integer", "minimum": 1 })),
-        ("command", json!({ "type": "string" })),
-        ("arguments", json!({ "type": "object" })),
-        ("timeout_ms", json!({ "type": "integer", "minimum": 1 })),
-    ];
-    for (key, value) in entries {
-        properties.insert(key.to_owned(), value);
+fn format_tcp_origin(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("tcp://[{host}]:{port}")
+    } else {
+        format!("tcp://{host}:{port}")
     }
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "properties": properties,
-        "required": ["action"]
-    })
 }
 
 #[async_trait]
@@ -632,16 +624,39 @@ impl Tool for DapTool {
             }
         }
 
+        let has_socket_transport = !matches!(self.config.default_transport, DapTransport::Stdio)
+            || self
+                .config
+                .adapter_transports
+                .values()
+                .any(|transport| !matches!(transport, DapTransport::Stdio));
+        let has_unix_socket_transport = matches!(
+            self.config.default_transport,
+            DapTransport::UnixSocket { .. }
+        ) || self
+            .config
+            .adapter_transports
+            .values()
+            .any(|transport| matches!(transport, DapTransport::UnixSocket { .. }));
+
         let mut required_capabilities = if has_unconfined {
             full_access_capabilities().to_vec()
         } else {
-            vec![CapabilitySpec::ProcessSpawn {
+            let mut caps = vec![CapabilitySpec::ProcessSpawn {
                 allowed_program_handles: vec![
                     static_handle(DAP_ADAPTER_PROGRAM_HANDLE),
                     static_handle(DEBUG_CONTROL_HANDLE),
                 ],
-                allow_network: false,
-            }]
+                allow_network: has_socket_transport,
+            }];
+            if has_unix_socket_transport {
+                caps.push(CapabilitySpec::FsWrite {
+                    root_handle: root_handle.clone(),
+                    subpath: None,
+                    max_write_bytes: None,
+                });
+            }
+            caps
         };
         required_capabilities.push(CapabilitySpec::FsRead {
             root_handle,
@@ -692,9 +707,12 @@ impl Tool for DapTool {
                 },
             });
         }
+        let mut launch_transport = None;
         let has_full_access = match input.action {
             DebugAction::Launch | DebugAction::Attach => {
                 let adapter = self.config.adapter_to_start(&input)?;
+                let transport = self.config.transport_for_adapter(&adapter.name);
+                launch_transport = Some(transport);
                 adapter.execution_mode == DapExecutionMode::CleanEnvProcess
             }
             action => {
@@ -705,15 +723,38 @@ impl Tool for DapTool {
         if has_full_access {
             capabilities.retain(|spec| !matches!(spec, CapabilitySpec::ProcessSpawn { .. }));
             capabilities.extend(full_access_capabilities());
+        } else if let Some(ref transport) = launch_transport {
+            if !matches!(transport, DapTransport::Stdio) {
+                for spec in &mut capabilities {
+                    if let CapabilitySpec::ProcessSpawn { allow_network, .. } = spec {
+                        *allow_network = true;
+                    }
+                }
+            }
+            if matches!(transport, DapTransport::UnixSocket { .. }) {
+                capabilities.push(CapabilitySpec::FsWrite {
+                    root_handle: static_handle(WORKSPACE_ROOT_HANDLE),
+                    subpath: None,
+                    max_write_bytes: None,
+                });
+            }
+        }
+        if let Some(DapTransport::Tcp {
+            host,
+            port: Some(port),
+            ..
+        }) = launch_transport
+        {
+            capabilities.push(CapabilitySpec::NetworkConnect {
+                origin: format_tcp_origin(&host, port),
+                protocol: NetworkProtocol::Tcp,
+                redirect_policy: RedirectPolicy::DenyAll,
+            });
         }
         if let (DebugAction::Attach, Some(port)) = (input.action, input.port) {
             let host = input.host.as_deref().unwrap_or("127.0.0.1");
             capabilities.push(CapabilitySpec::NetworkConnect {
-                origin: if host.contains(':') && !host.starts_with('[') {
-                    format!("tcp://[{host}]:{port}")
-                } else {
-                    format!("tcp://{host}:{port}")
-                },
+                origin: format_tcp_origin(host, port),
                 protocol: NetworkProtocol::Tcp,
                 redirect_policy: RedirectPolicy::DenyAll,
             });
@@ -758,18 +799,33 @@ impl Tool for DapTool {
         self.authorize_base_action(&invocation, &classification)
             .await?;
 
-        // 2. For `launch`/`attach`, resolve the adapter and check unconfined authority BEFORE
-        //    attenuating or caching any session principal.
+        // 2. For `launch`/`attach`, resolve the adapter, check transport/unconfined authority,
+        //    and validate workspace path containment BEFORE attenuating or caching any principal.
         let launch_target = if input.action.spawns_adapter() {
             let adapter = self.config.adapter_to_start(&input)?;
+            let transport = self.config.transport_for_adapter(&adapter.name);
             if adapter.execution_mode == DapExecutionMode::CleanEnvProcess {
                 self.authorize_unconfined_action(&invocation, input.action)?;
+            } else {
+                self.authorize_confined_transport(&invocation, input.action, &transport)?;
+            }
+            if input.program.is_some() || input.cwd.is_some() {
+                let workspace = self.root.as_ref().ok_or_else(|| {
+                    DapError::InvalidArgument("the workspace directory is not valid".to_owned())
+                })?;
+                if let Some(ref raw_program) = input.program {
+                    let _ = workspace.resolve_contained_path(raw_program)?;
+                }
+                if let Some(ref raw_cwd) = input.cwd {
+                    let _ = workspace.resolve_contained_path(raw_cwd)?;
+                }
             }
             let principal = self
                 .adapter_principal_for_session(
                     invocation.session_id,
                     &classification,
                     adapter.execution_mode,
+                    &transport,
                 )
                 .await?;
             Some(AuthorizedAdapterLaunch { adapter, principal })

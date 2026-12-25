@@ -430,6 +430,21 @@ impl DapTransport {
             connect_only: true,
         }
     }
+
+    /// Returns `true` iff this transport connects directly to an already-running external DAP
+    /// server instead of spawning a supervised adapter subprocess.
+    pub(crate) const fn is_connect_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Tcp {
+                connect_only: true,
+                ..
+            } | Self::UnixSocket {
+                connect_only: true,
+                ..
+            }
+        )
+    }
 }
 
 /// DAP `Module`.

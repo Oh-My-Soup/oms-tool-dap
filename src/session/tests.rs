@@ -1,3 +1,6 @@
+//! Unit tests for [`DapSessionManager`] execution state transitions, disconnect handling, and
+//! child-session tree teardown.
+
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -59,7 +62,8 @@ async fn register(
         function_breakpoints: Mutex::new(Vec::new()),
         instruction_breakpoints: Mutex::new(Vec::new()),
         data_breakpoints: Mutex::new(Vec::new()),
-        breakpoint_change: Mutex::new(()),
+        tree_breakpoint_change: Arc::new(Mutex::new(())),
+        ready_for_breakpoints: AtomicBool::new(true),
     });
     mgr.register_session(&session).await.expect("a free ID");
 }
@@ -267,4 +271,221 @@ async fn disconnect_removes_the_session_when_the_kill_fails() {
         .await
         .expect("the remaining session must have become active");
     assert_eq!(next.session_id, "healthy");
+}
+
+#[tokio::test]
+async fn teardown_of_failed_child_detaches_id_from_starting_parent() {
+    let mgr = manager();
+    let parent_client = DapClient::without_adapter(false);
+    let child_client = DapClient::without_adapter(false);
+    let tree_lock = Arc::new(Mutex::new(()));
+
+    let parent = Arc::new(ManagedDapSession {
+        dap_session_id: "starting-parent".to_owned(),
+        owner_oms_session: CALLER,
+        adapter_name: "fake".to_owned(),
+        cwd: PathBuf::from("/"),
+        program: Some(PathBuf::from("/app")),
+        client: Arc::new(parent_client),
+        parent_session_id: None,
+        root_session_id: "starting-parent".to_owned(),
+        depth: 0,
+        child_session_ids: Mutex::new(vec!["starting-parent-child-1".to_owned()]),
+        pending_children: AtomicUsize::new(0),
+        tearing_down: AtomicBool::new(false),
+        source_breakpoints: Mutex::new(BTreeMap::new()),
+        function_breakpoints: Mutex::new(Vec::new()),
+        instruction_breakpoints: Mutex::new(Vec::new()),
+        data_breakpoints: Mutex::new(Vec::new()),
+        tree_breakpoint_change: Arc::clone(&tree_lock),
+        ready_for_breakpoints: AtomicBool::new(true),
+    });
+    let child = Arc::new(ManagedDapSession {
+        dap_session_id: "starting-parent-child-1".to_owned(),
+        owner_oms_session: CALLER,
+        adapter_name: "fake".to_owned(),
+        cwd: PathBuf::from("/"),
+        program: None,
+        client: Arc::new(child_client),
+        parent_session_id: Some("starting-parent".to_owned()),
+        root_session_id: "starting-parent".to_owned(),
+        depth: 1,
+        child_session_ids: Mutex::new(Vec::new()),
+        pending_children: AtomicUsize::new(0),
+        tearing_down: AtomicBool::new(false),
+        source_breakpoints: Mutex::new(BTreeMap::new()),
+        function_breakpoints: Mutex::new(Vec::new()),
+        instruction_breakpoints: Mutex::new(Vec::new()),
+        data_breakpoints: Mutex::new(Vec::new()),
+        tree_breakpoint_change: tree_lock,
+        ready_for_breakpoints: AtomicBool::new(false),
+    });
+
+    mgr.state
+        .starting_parents
+        .lock()
+        .await
+        .insert("starting-parent".to_owned(), Arc::clone(&parent));
+    mgr.state
+        .sessions
+        .lock()
+        .await
+        .insert("starting-parent-child-1".to_owned(), child);
+
+    // Simulate failed `start_child_debuggee` calling `teardown_subtree` while parent is still in
+    // `starting_parents`.
+    let (_, teardown_res) = mgr
+        .state
+        .teardown_subtree("starting-parent-child-1", false)
+        .await
+        .expect("child torn down");
+    teardown_res.expect("teardown ok");
+
+    assert!(
+        parent.child_session_ids.lock().await.is_empty(),
+        "failed child must be detached from starting parent's child_session_ids"
+    );
+    assert!(
+        !mgr.state
+            .sessions
+            .lock()
+            .await
+            .contains_key("starting-parent-child-1")
+    );
+
+    // Once parent finishes registering, its summary must report zero dangling child IDs.
+    mgr.register_session(&parent)
+        .await
+        .expect("register starting parent");
+    let listed = mgr.list_sessions(CALLER).await;
+    assert_eq!(listed.len(), 1);
+    assert!(
+        listed[0].child_session_ids.is_empty(),
+        "parent summary must contain no dangling child IDs: {:?}",
+        listed[0].child_session_ids
+    );
+}
+
+#[tokio::test]
+async fn concurrent_parent_and_child_breakpoint_mutations_converge_without_races() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("main.rs"), "fn main() {}\n").expect("write main.rs");
+    let mgr = DapSessionManager::new(
+        tmp.path(),
+        DapClientConfig::for_workspace(tmp.path()),
+        DapExecutionMode::OsConfined,
+    )
+    .expect("manager");
+
+    let (parent_adapter, parent_client) = connect();
+    let (child_adapter, child_client) = connect();
+    let tree_lock = Arc::new(Mutex::new(()));
+
+    let parent = Arc::new(ManagedDapSession {
+        dap_session_id: "bp-parent".to_owned(),
+        owner_oms_session: CALLER,
+        adapter_name: "fake".to_owned(),
+        cwd: tmp.path().to_path_buf(),
+        program: Some(tmp.path().join("app")),
+        client: Arc::new(parent_client),
+        parent_session_id: None,
+        root_session_id: "bp-parent".to_owned(),
+        depth: 0,
+        child_session_ids: Mutex::new(vec!["bp-child".to_owned()]),
+        pending_children: AtomicUsize::new(0),
+        tearing_down: AtomicBool::new(false),
+        source_breakpoints: Mutex::new(BTreeMap::new()),
+        function_breakpoints: Mutex::new(Vec::new()),
+        instruction_breakpoints: Mutex::new(Vec::new()),
+        data_breakpoints: Mutex::new(Vec::new()),
+        tree_breakpoint_change: Arc::clone(&tree_lock),
+        ready_for_breakpoints: AtomicBool::new(true),
+    });
+    let child = Arc::new(ManagedDapSession {
+        dap_session_id: "bp-child".to_owned(),
+        owner_oms_session: CALLER,
+        adapter_name: "fake".to_owned(),
+        cwd: tmp.path().to_path_buf(),
+        program: None,
+        client: Arc::new(child_client),
+        parent_session_id: Some("bp-parent".to_owned()),
+        root_session_id: "bp-parent".to_owned(),
+        depth: 1,
+        child_session_ids: Mutex::new(Vec::new()),
+        pending_children: AtomicUsize::new(0),
+        tearing_down: AtomicBool::new(false),
+        source_breakpoints: Mutex::new(BTreeMap::new()),
+        function_breakpoints: Mutex::new(Vec::new()),
+        instruction_breakpoints: Mutex::new(Vec::new()),
+        data_breakpoints: Mutex::new(Vec::new()),
+        tree_breakpoint_change: tree_lock,
+        ready_for_breakpoints: AtomicBool::new(true),
+    });
+    mgr.register_session(&parent).await.expect("reg parent");
+    mgr.register_session(&child).await.expect("reg child");
+
+    // Drive both fake adapters to echo back every `setBreakpoints` request as verified.
+    let serve = |mut adapter: FakeAdapter| async move {
+        for _ in 0..2 {
+            let (request_seq, command, args) = adapter.next_request().await.expect("bp request");
+            assert_eq!(command, "setBreakpoints");
+            let bps: Vec<Value> = args["breakpoints"]
+                .as_array()
+                .expect("breakpoints array")
+                .iter()
+                .enumerate()
+                .map(|(idx, bp)| {
+                    json!({
+                        "id": idx + 1,
+                        "verified": true,
+                        "line": bp["line"]
+                    })
+                })
+                .collect();
+            adapter
+                .send(&DapWireMessage::Response {
+                    seq: 0,
+                    request_seq,
+                    success: true,
+                    command,
+                    message: None,
+                    body: Some(json!({ "breakpoints": bps })),
+                })
+                .await;
+        }
+    };
+
+    let (res_parent, res_child, (), ()) = tokio::join!(
+        mgr.set_breakpoint(CALLER, Some("bp-parent"), "main.rs", 10, None, None),
+        mgr.set_breakpoint(CALLER, Some("bp-child"), "main.rs", 20, None, None),
+        serve(parent_adapter),
+        serve(child_adapter),
+    );
+    res_parent.expect("parent breakpoint");
+    res_child.expect("child breakpoint");
+
+    let resolved_file = mgr
+        .workspace()
+        .resolve_contained_path("main.rs")
+        .expect("main.rs");
+    let parent_lines: Vec<u32> = parent
+        .source_breakpoints
+        .lock()
+        .await
+        .get(&resolved_file)
+        .expect("parent bps")
+        .iter()
+        .map(|bp| bp.line)
+        .collect();
+    let child_lines: Vec<u32> = child
+        .source_breakpoints
+        .lock()
+        .await
+        .get(&resolved_file)
+        .expect("child bps")
+        .iter()
+        .map(|bp| bp.line)
+        .collect();
+    assert_eq!(parent_lines, vec![10, 20]);
+    assert_eq!(child_lines, vec![10, 20]);
 }
