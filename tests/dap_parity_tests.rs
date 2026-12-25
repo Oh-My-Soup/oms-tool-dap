@@ -1043,9 +1043,21 @@ async fn unix_socket_mock_dap_transport_spawn_and_connect_roundtrip() {
         .expect("disconnect UDS");
     assert!(wait_until_pid_gone(uds_pid).await);
 
-    // 2. Explicit socket path + second direct client connection via `unix_socket_connect`.
-    let explicit_sock = PathBuf::from(format!("/tmp/oms-dap-test-{}.sock", std::process::id()));
-    drop(std::fs::remove_file(&explicit_sock));
+    // 2. Explicit socket path inside a unique private temporary directory (RFC-0002 CS-51)
+    //    + second direct client connection via `unix_socket_connect`.
+    let default_sock_dir = tempfile::Builder::new()
+        .prefix("odap-")
+        .tempdir()
+        .expect("socket tempdir");
+    let sock_dir = if default_sock_dir.path().join("d.sock").as_os_str().len() <= 100 {
+        default_sock_dir
+    } else {
+        tempfile::Builder::new()
+            .prefix("odap-")
+            .tempdir_in("/tmp")
+            .expect("short socket tempdir")
+    };
+    let explicit_sock = sock_dir.path().join("d.sock");
 
     mgr.launch_with_transport(
         caller,
@@ -1094,7 +1106,7 @@ async fn unix_socket_mock_dap_transport_spawn_and_connect_roundtrip() {
     assert_eq!(client_threads.len(), 2);
 
     mgr.shutdown_all().await;
-    drop(std::fs::remove_file(&explicit_sock));
+    drop(sock_dir);
 }
 
 // ============================================================================
@@ -1122,7 +1134,7 @@ async fn start_debugging_manages_bounded_child_session_tree_and_synchronized_tea
             dap_session_id: Some("tree-root".to_owned()),
             adapter_name: "js-debug".to_owned(),
             adapter_program: mock_dap_adapter_bin(),
-            adapter_args: vec!["--tcp-port".to_owned(), "${port}".to_owned()],
+            adapter_args: vec!["--port".to_owned(), "0".to_owned()],
             program: "app".to_owned(),
             program_args: Vec::new(),
             cwd: None,
@@ -1274,7 +1286,7 @@ async fn start_debugging_enforces_tree_count_limit_and_workspace_containment() {
             dap_session_id: Some("bounded-root".to_owned()),
             adapter_name: "js-debug".to_owned(),
             adapter_program: mock_dap_adapter_bin(),
-            adapter_args: vec!["--tcp-port".to_owned(), "${port}".to_owned()],
+            adapter_args: vec!["--port".to_owned(), "0".to_owned()],
             program: "app".to_owned(),
             program_args: Vec::new(),
             cwd: None,
@@ -1617,7 +1629,7 @@ async fn dap_tool_launches_tcp_transport_adapter_and_renders_child_sessions_in_s
             .with_adapter(DebugAdapter {
                 name: "js-debug".to_owned(),
                 program: mock_dap_adapter_bin(),
-                args: vec!["--tcp-port".to_owned(), "${port}".to_owned()],
+                args: vec!["--port".to_owned(), "0".to_owned()],
                 languages: vec!["javascript".to_owned()],
                 execution_mode: DapExecutionMode::CleanEnvProcess,
                 env: None,
@@ -1764,7 +1776,7 @@ async fn confined_socket_transports_enforce_principal_policies_and_revocation_co
             dap_session_id: Some("rev-tcp-root".to_owned()),
             adapter_name: "js-debug".to_owned(),
             adapter_program: mock_dap_adapter_bin(),
-            adapter_args: vec!["--tcp-port".to_owned(), "${port}".to_owned()],
+            adapter_args: vec!["--port".to_owned(), "0".to_owned()],
             program: "app".to_owned(),
             program_args: Vec::new(),
             cwd: None,
@@ -1810,6 +1822,691 @@ async fn confined_socket_transports_enforce_principal_policies_and_revocation_co
         assert!(
             matches!(after_revoke, DapError::Revoked { .. }),
             "expected Revoked for {sid}, got {after_revoke:?}"
+        );
+    }
+
+    mgr.shutdown_all().await;
+}
+
+// ============================================================================
+// Remediation Regression Coverage (Transport Fail-Fast, Containment, Confinement,
+// Reserved Custom Commands, and Tree Concurrency)
+// ============================================================================
+
+#[tokio::test]
+async fn tcp_and_unix_socket_spawns_fail_fast_when_adapter_exits_before_listening() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+    let caller = SessionId::new(517);
+
+    let mgr = DapSessionManager::new(
+        tmp.path(),
+        DapClientConfig::for_workspace(tmp.path()),
+        DapExecutionMode::CleanEnvProcess,
+    )
+    .expect("manager");
+
+    // 1. Occupy a loopback TCP port so the spawned adapter exits immediately with EADDRINUSE.
+    //    `wait_for_tcp_adapter_and_connect` must fail fast (far below the 10s timeout) and never
+    //    connect to the unrelated listener.
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind occupied listener");
+    let busy_port = occupied.local_addr().expect("busy local addr").port();
+
+    let started = std::time::Instant::now();
+    let err = mgr
+        .launch_with_transport(
+            caller,
+            DapLaunchRequest {
+                dap_session_id: Some("busy-port".to_owned()),
+                adapter_name: "js-debug".to_owned(),
+                adapter_program: mock_dap_adapter_bin(),
+                adapter_args: vec!["--tcp-port".to_owned(), "${port}".to_owned()],
+                program: "app".to_owned(),
+                program_args: Vec::new(),
+                cwd: None,
+                stop_on_entry: true,
+                accepts_directory_program: false,
+                principal: None,
+                runtime: None,
+            },
+            DapTransport::Tcp {
+                host: "127.0.0.1".to_owned(),
+                port: Some(busy_port),
+                connect_only: false,
+                allow_non_loopback: false,
+            },
+        )
+        .await
+        .expect_err("pinned busy TCP port must fail closed");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(err, DapError::TransportClosed(_)),
+        "expected fast TransportClosed on child exit, got {err:?} after {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "TCP spawn should fail fast on child exit rather than polling 10s (took {elapsed:?})"
+    );
+    drop(occupied);
+
+    // 2. Unix socket spawn pointing into a nonexistent parent directory exits immediately;
+    //    must fail fast with TransportClosed instead of polling for 10s.
+    #[cfg(unix)]
+    {
+        let missing_sock = tmp.path().join("no-such-dir/dead.sock");
+        let uds_started = std::time::Instant::now();
+        let uds_err = mgr
+            .launch_with_transport(
+                caller,
+                DapLaunchRequest {
+                    dap_session_id: Some("dead-uds".to_owned()),
+                    adapter_name: "delve".to_owned(),
+                    adapter_program: mock_dap_adapter_bin(),
+                    adapter_args: vec!["--unix-socket".to_owned(), "${socket}".to_owned()],
+                    program: "app".to_owned(),
+                    program_args: Vec::new(),
+                    cwd: None,
+                    stop_on_entry: true,
+                    accepts_directory_program: false,
+                    principal: None,
+                    runtime: None,
+                },
+                DapTransport::unix_socket_spawn(Some(missing_sock)),
+            )
+            .await
+            .expect_err("UDS spawn with nonexistent socket parent must fail fast");
+        let uds_elapsed = uds_started.elapsed();
+        assert!(
+            matches!(uds_err, DapError::TransportClosed(_)),
+            "expected fast TransportClosed for dead UDS adapter, got {uds_err:?} after {uds_elapsed:?}"
+        );
+        assert!(
+            uds_elapsed < Duration::from_secs(4),
+            "UDS spawn should fail fast on child exit rather than polling 10s (took {uds_elapsed:?})"
+        );
+    }
+
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn parallel_tcp_port_zero_launches_isolate_sessions_without_port_collisions() {
+    use std::collections::BTreeSet;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+    let caller = SessionId::new(518);
+
+    let mgr = Arc::new(
+        DapSessionManager::new(
+            tmp.path(),
+            DapClientConfig::for_workspace(tmp.path()),
+            DapExecutionMode::CleanEnvProcess,
+        )
+        .expect("manager"),
+    );
+
+    let mut launches = tokio::task::JoinSet::new();
+    for idx in 0..6u32 {
+        let mgr_clone = Arc::clone(&mgr);
+        let args = if idx % 2 == 0 {
+            vec!["--port".to_owned(), "0".to_owned()]
+        } else {
+            vec!["--tcp-port".to_owned(), "${port}".to_owned()]
+        };
+        launches.spawn(async move {
+            let sid = format!("par-tcp-{idx}");
+            mgr_clone
+                .launch_with_transport(
+                    caller,
+                    DapLaunchRequest {
+                        dap_session_id: Some(sid.clone()),
+                        adapter_name: "js-debug".to_owned(),
+                        adapter_program: mock_dap_adapter_bin(),
+                        adapter_args: args,
+                        program: "app".to_owned(),
+                        program_args: Vec::new(),
+                        cwd: None,
+                        stop_on_entry: true,
+                        accepts_directory_program: false,
+                        principal: None,
+                        runtime: None,
+                    },
+                    DapTransport::tcp_spawn_loopback(),
+                )
+                .await
+                .expect("parallel TCP launch");
+            let port = mgr_clone
+                .adapter_tcp_port(caller, Some(&sid))
+                .await
+                .expect("port lookup")
+                .expect("port set");
+            let (_, echoed) = mgr_clone
+                .custom_request(
+                    caller,
+                    Some(&sid),
+                    "echoCustom",
+                    Some(json!({ "idx": idx })),
+                )
+                .await
+                .expect("echoCustom on parallel TCP session");
+            assert_eq!(echoed["echoed"]["idx"], idx);
+            port
+        });
+    }
+
+    let mut seen_ports = BTreeSet::new();
+    while let Some(joined) = launches.join_next().await {
+        let port = joined.expect("parallel task ok");
+        assert!(
+            seen_ports.insert(port),
+            "parallel TCP sessions must not collide on port {port}"
+        );
+    }
+    assert_eq!(seen_ports.len(), 6);
+    mgr.shutdown_all().await;
+}
+
+#[test]
+fn registry_discover_fails_closed_on_parent_traversal_and_escaping_symlinks() {
+    let outer = tempfile::tempdir().expect("outer tempdir");
+    let outside = outer.path().join("outside");
+    let workspace = outer.path().join("workspace");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::create_dir_all(workspace.join("existing_subdir")).expect("existing_subdir");
+    std::fs::write(outer.path().join("Cargo.toml"), "[package]\n").expect("outer Cargo.toml");
+    std::fs::write(outside.join("Cargo.toml"), "[package]\n").expect("outside Cargo.toml");
+    std::fs::write(outside.join("Leak.sln"), "").expect("outside sln");
+
+    let registry = DapAdapterRegistry::builtin();
+
+    // Parent traversal through a nonexistent leaf directory must fail closed (zero matches and
+    // zero marker leakage from outside `workspace`).
+    for escaping in [
+        Path::new("existing_subdir/../../outside/nonexistent/app.py"),
+        Path::new("../outside/app.py"),
+        Path::new("../outside/nonexistent/Program.cs"),
+        outside.join("app.py").as_path(),
+    ] {
+        let matches = registry.discover(&workspace, Some(escaping), None);
+        assert!(
+            matches.is_empty(),
+            "escaping path `{}` must fail closed, got {matches:?}",
+            escaping.display()
+        );
+    }
+
+    // Escaping symlink inside workspace must also fail closed even with a nonexistent leaf.
+    #[cfg(unix)]
+    {
+        let escape_link = workspace.join("escape_link");
+        std::os::unix::fs::symlink(&outside, &escape_link).expect("create escape symlink");
+        let symlink_matches = registry.discover(
+            &workspace,
+            Some(Path::new("escape_link/nonexistent/app.py")),
+            None,
+        );
+        assert!(
+            symlink_matches.is_empty(),
+            "escaping symlink path must fail closed, got {symlink_matches:?}"
+        );
+    }
+
+    // Legitimate nonexistent leaf strictly inside workspace still discovers workspace markers.
+    std::fs::write(workspace.join("pyproject.toml"), "").expect("ws pyproject");
+    let inside = registry.discover(
+        &workspace,
+        Some(Path::new("existing_subdir/nonexistent/app.py")),
+        None,
+    );
+    assert!(
+        inside
+            .first()
+            .is_some_and(|entry| entry.adapter.name == "debugpy"
+                && entry
+                    .matched_root_markers
+                    .contains(&"pyproject.toml".to_owned())),
+        "valid in-workspace nonexistent leaf must still discover workspace markers: {inside:?}"
+    );
+}
+
+#[tokio::test]
+async fn connect_only_transports_enforce_execution_mode_principal_network_and_confined_uds_bounds()
+{
+    use oms_contracts::AuthorizationDomain;
+    use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
+    use oms_tool_dap::{DapAdapterPrincipal, DapClient};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+    let scope = ResourceScope::Single(88);
+    let session = SessionId::new(519);
+
+    // 1. `OsConfined` session manager refuses `connect_only` TCP (and UDS) fail-closed.
+    let confined_mgr = DapSessionManager::new(
+        tmp.path(),
+        DapClientConfig::for_workspace(tmp.path()),
+        DapExecutionMode::OsConfined,
+    )
+    .expect("confined manager");
+    let tcp_err = confined_mgr
+        .launch_with_transport(
+            session,
+            DapLaunchRequest {
+                dap_session_id: Some("confined-connect-tcp".to_owned()),
+                adapter_name: "js-debug".to_owned(),
+                adapter_program: mock_dap_adapter_bin(),
+                adapter_args: Vec::new(),
+                program: "app".to_owned(),
+                program_args: Vec::new(),
+                cwd: None,
+                stop_on_entry: true,
+                accepts_directory_program: false,
+                principal: None,
+                runtime: None,
+            },
+            DapTransport::tcp_connect_loopback(4711),
+        )
+        .await
+        .expect_err("OsConfined must reject connect_only TCP");
+    assert!(
+        matches!(tcp_err, DapError::CapabilityDenied { .. }),
+        "{tcp_err:?}"
+    );
+
+    // 2. `DapClient::connect_tcp` rejects a principal lacking `network_connect`.
+    let mut no_net_flags = CapFlags::empty();
+    no_net_flags.fs_read = true;
+    no_net_flags.process_spawn = true;
+    no_net_flags.delegate = true;
+    let no_net_caps = CapabilitySet {
+        flags: no_net_flags,
+        resource_scope: scope,
+        secret_scope: ResourceScope::Empty,
+    };
+    let no_net_principal = Arc::new(
+        DapAdapterPrincipal::attenuate(
+            "connect-no-net",
+            session,
+            AuthorizationDomain::new("dap-connect-no-net").unwrap(),
+            no_net_caps,
+            no_net_caps,
+        )
+        .expect("no-net principal"),
+    );
+    let connect_tcp_err = DapClient::connect_tcp(
+        "js-debug",
+        "127.0.0.1",
+        4711,
+        false,
+        Some(Arc::clone(&no_net_principal)),
+        DapClientConfig::for_workspace(tmp.path()),
+    )
+    .await
+    .err()
+    .expect("connect_tcp without network_connect on principal must fail closed");
+    assert!(
+        matches!(connect_tcp_err, DapError::CapabilityDenied { .. }),
+        "{connect_tcp_err:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        use oms_confinement::ConfinementPolicy;
+
+        let uds_err = confined_mgr
+            .launch_with_transport(
+                session,
+                DapLaunchRequest {
+                    dap_session_id: Some("confined-connect-uds".to_owned()),
+                    adapter_name: "delve".to_owned(),
+                    adapter_program: mock_dap_adapter_bin(),
+                    adapter_args: Vec::new(),
+                    program: "app".to_owned(),
+                    program_args: Vec::new(),
+                    cwd: None,
+                    stop_on_entry: true,
+                    accepts_directory_program: false,
+                    principal: None,
+                    runtime: None,
+                },
+                DapTransport::unix_socket_connect(tmp.path().join("ext.sock")),
+            )
+            .await
+            .expect_err("OsConfined must reject connect_only UDS");
+        assert!(
+            matches!(uds_err, DapError::CapabilityDenied { .. }),
+            "{uds_err:?}"
+        );
+
+        let connect_uds_err = DapClient::connect_unix_socket(
+            "delve",
+            tmp.path().join("ext.sock"),
+            Some(Arc::clone(&no_net_principal)),
+            DapClientConfig::for_workspace(tmp.path()),
+        )
+        .await
+        .err()
+        .expect("connect_unix_socket without network_connect on principal must fail closed");
+        assert!(
+            matches!(connect_uds_err, DapError::CapabilityDenied { .. }),
+            "{connect_uds_err:?}"
+        );
+
+        // 3. `spawn_unix_socket_confined` refuses `/tmp/*.sock` and arbitrary unvalidated parents
+        //    rather than widening `policy.read_write_paths` to `/tmp`.
+        let mut rw_net_flags = no_net_flags;
+        rw_net_flags.network_connect = true;
+        rw_net_flags.fs_write = true;
+        let rw_net_caps = CapabilitySet {
+            flags: rw_net_flags,
+            resource_scope: scope,
+            secret_scope: ResourceScope::Empty,
+        };
+        let rw_principal = Arc::new(
+            DapAdapterPrincipal::attenuate(
+                "confined-uds-check",
+                session,
+                AuthorizationDomain::new("dap-confined-uds-check").unwrap(),
+                rw_net_caps,
+                rw_net_caps,
+            )
+            .expect("rw principal"),
+        );
+
+        let tmp_sock_policy =
+            ConfinementPolicy::new(mock_dap_adapter_bin(), "dap-confined-uds-check")
+                .with_read_write_path("/tmp");
+        let shared_tmp_err = DapClient::spawn_unix_socket_confined(
+            "confined-uds-check",
+            Arc::clone(&rw_principal),
+            tmp_sock_policy,
+            &[],
+            Some(PathBuf::from("/tmp/forbidden-confined.sock")),
+            DapClientConfig::for_workspace(tmp.path()),
+        )
+        .await
+        .err()
+        .expect("spawn_unix_socket_confined must refuse /tmp sockets");
+        assert!(
+            matches!(shared_tmp_err, DapError::InvalidPolicy { .. }),
+            "expected InvalidPolicy for /tmp socket, got {shared_tmp_err:?}"
+        );
+
+        let private_dir = tempfile::Builder::new()
+            .prefix("odap-unauth-")
+            .tempdir()
+            .expect("private dir");
+        let unauth_policy =
+            ConfinementPolicy::new(mock_dap_adapter_bin(), "dap-confined-uds-check");
+        let unauth_err = DapClient::spawn_unix_socket_confined(
+            "confined-uds-check",
+            rw_principal,
+            unauth_policy,
+            &[],
+            Some(private_dir.path().join("s.sock")),
+            DapClientConfig::for_workspace(tmp.path()),
+        )
+        .await
+        .err()
+        .expect("spawn_unix_socket_confined must refuse parent not in policy.read_write_paths");
+        assert!(
+            matches!(unauth_err, DapError::InvalidPolicy { .. }),
+            "expected InvalidPolicy for unauthorized parent, got {unauth_err:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dap_tool_launches_confined_tcp_adapter_and_revokes_child_sessions() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+    let session = SessionId::new(520);
+
+    let tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter(DebugAdapter {
+                name: "codelldb".to_owned(),
+                program: mock_dap_adapter_bin(),
+                args: vec!["--port".to_owned(), "0".to_owned()],
+                languages: vec!["rust".to_owned()],
+                execution_mode: DapExecutionMode::OsConfined,
+                env: None,
+            })
+            .with_adapter_transport("codelldb", DapTransport::tcp_spawn_loopback()),
+    );
+
+    // Launch an OS-confined TCP adapter through DapTool (verifies principal grants
+    // `network_connect` for confined TCP while staying sandboxed without host FsWrite).
+    run_tool(
+        &tool,
+        session,
+        json!({
+            "action": "launch",
+            "session_id": "confined-tcp-root",
+            "adapter": "codelldb",
+            "program": "app",
+            "stop_on_entry": true
+        }),
+    )
+    .await
+    .expect("confined TCP adapter must launch through DapTool");
+
+    let threads = run_tool(
+        &tool,
+        session,
+        json!({ "action": "threads", "session_id": "confined-tcp-root" }),
+    )
+    .await
+    .expect("threads on confined TCP adapter");
+    assert!(text_of(&threads).contains("main"));
+
+    let child_spawn = run_tool(
+        &tool,
+        session,
+        json!({
+            "action": "custom_request",
+            "session_id": "confined-tcp-root",
+            "command": "triggerStartDebugging",
+            "arguments": {
+                "request": "attach",
+                "configuration": { "name": "confined-child" }
+            }
+        }),
+    )
+    .await
+    .expect("spawn child on confined TCP adapter");
+    assert_eq!(child_spawn.details_json["customBody"]["accepted"], true);
+
+    let listed = run_tool(&tool, session, json!({ "action": "sessions" }))
+        .await
+        .expect("sessions");
+    assert!(text_of(&listed).contains("children=1"));
+
+    tool.revoke_session(session)
+        .await
+        .expect("revoke confined TCP session");
+    let denied = run_tool(
+        &tool,
+        session,
+        json!({ "action": "threads", "session_id": "confined-tcp-root" }),
+    )
+    .await
+    .expect_err("revoked session must fail closed");
+    assert!(
+        matches!(denied, SdkError::CapabilityDenied(_)),
+        "{denied:?}"
+    );
+
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn custom_request_rejects_reserved_security_and_lifecycle_dap_commands_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = mock_tool(tmp.path(), &[]);
+    let session = SessionId::new(521);
+
+    run_tool(
+        &tool,
+        session,
+        json!({ "action": "launch", "program": "app", "stop_on_entry": true }),
+    )
+    .await
+    .expect("launch");
+
+    let reserved = [
+        "initialize",
+        "configurationDone",
+        "launch",
+        "Launch",
+        "attach",
+        "ATTACH",
+        "restart",
+        "disconnect",
+        "terminate",
+        "setBreakpoints",
+        "SetBreakpoints",
+        "setFunctionBreakpoints",
+        "setInstructionBreakpoints",
+        "dataBreakpointInfo",
+        "setDataBreakpoints",
+        "writeMemory",
+        "WRITEMEMORY",
+        "evaluate",
+        "continue",
+        "next",
+        "stepIn",
+        "stepOut",
+        "pause",
+        "runInTerminal",
+        "startDebugging",
+    ];
+    for command in reserved {
+        let err = run_tool(
+            &tool,
+            session,
+            json!({
+                "action": "custom_request",
+                "command": command,
+                "arguments": { "pid": 0, "program": "/etc/passwd" }
+            }),
+        )
+        .await
+        .expect_err(&format!(
+            "reserved DAP command `{command}` must be denied in custom_request"
+        ));
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for `{command}`, got {err:?}"
+        );
+    }
+
+    // Legitimate vendor custom commands continue to work cleanly.
+    let allowed = run_tool(
+        &tool,
+        session,
+        json!({
+            "action": "custom_request",
+            "command": "echoCustom",
+            "arguments": { "ok": true }
+        }),
+    )
+    .await
+    .expect("vendor custom command still allowed");
+    assert_eq!(allowed.details_json["customBody"]["echoed"]["ok"], true);
+
+    tool.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn concurrent_breakpoint_updates_across_parent_and_child_converge_consistently() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+    std::fs::write(
+        tmp.path().join("main.rs"),
+        "fn main() {\n  let x = 1;\n  let y = 2;\n  let z = 3;\n  let w = 4;\n  let v = 5;\n}\n",
+    )
+    .expect("write main.rs");
+    let caller = SessionId::new(522);
+
+    let mgr = Arc::new(
+        DapSessionManager::new(
+            tmp.path(),
+            DapClientConfig::for_workspace(tmp.path()),
+            DapExecutionMode::CleanEnvProcess,
+        )
+        .expect("manager"),
+    );
+
+    mgr.launch_with_transport(
+        caller,
+        DapLaunchRequest {
+            dap_session_id: Some("race-parent".to_owned()),
+            adapter_name: "js-debug".to_owned(),
+            adapter_program: mock_dap_adapter_bin(),
+            adapter_args: vec!["--port".to_owned(), "0".to_owned()],
+            program: "app".to_owned(),
+            program_args: Vec::new(),
+            cwd: None,
+            stop_on_entry: true,
+            accepts_directory_program: false,
+            principal: None,
+            runtime: None,
+        },
+        DapTransport::tcp_spawn_loopback(),
+    )
+    .await
+    .expect("launch TCP parent");
+
+    let (parent_snap, resp) = mgr
+        .custom_request(
+            caller,
+            Some("race-parent"),
+            "triggerStartDebugging",
+            Some(json!({
+                "request": "attach",
+                "configuration": { "name": "race-child" }
+            })),
+        )
+        .await
+        .expect("spawn child");
+    assert_eq!(resp["accepted"], true);
+    let child_id = parent_snap.child_session_ids[0].clone();
+
+    let (p1, c2, p3, c4) = tokio::join!(
+        mgr.set_breakpoint(caller, Some("race-parent"), "main.rs", 1, None, None),
+        mgr.set_breakpoint(caller, Some(&child_id), "main.rs", 2, None, None),
+        mgr.set_breakpoint(caller, Some("race-parent"), "main.rs", 3, None, None),
+        mgr.set_breakpoint(caller, Some(&child_id), "main.rs", 4, None, None),
+    );
+    p1.expect("parent bp 1");
+    c2.expect("child bp 2");
+    p3.expect("parent bp 3");
+    c4.expect("child bp 4");
+
+    let (fn_p, fn_c) = tokio::join!(
+        mgr.set_function_breakpoint(caller, Some("race-parent"), "alpha".to_owned(), None, None),
+        mgr.set_function_breakpoint(caller, Some(&child_id), "beta".to_owned(), None, None),
+    );
+    fn_p.expect("parent fn bp");
+    fn_c.expect("child fn bp");
+
+    let sessions = mgr.list_sessions(caller).await;
+    assert_eq!(sessions.len(), 2);
+    for summary in &sessions {
+        assert_eq!(
+            summary.breakpoint_count, 4,
+            "session `{}` lost a source breakpoint: {summary:?}",
+            summary.session_id
+        );
+        assert_eq!(
+            summary.function_breakpoint_count, 2,
+            "session `{}` lost a function breakpoint: {summary:?}",
+            summary.session_id
         );
     }
 
