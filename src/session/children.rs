@@ -56,6 +56,62 @@ impl Drop for PendingChildGuard {
     }
 }
 
+/// Cancellation-safe RAII rollback guard cleaning up an inserted child session (and closing its
+/// socket/subtree) if `handle_start_debugging` is aborted mid-handshake (for example when the
+/// parent connection hits EOF and aborts in-flight reverse-request tasks).
+struct ChildHandshakeRollbackGuard {
+    state: Arc<SessionRegistryState>,
+    child_session_id: String,
+    child_session: Arc<ManagedDapSession>,
+    armed: bool,
+}
+
+impl ChildHandshakeRollbackGuard {
+    fn new(
+        state: Arc<SessionRegistryState>,
+        child_session_id: String,
+        child_session: Arc<ManagedDapSession>,
+    ) -> Self {
+        Self {
+            state,
+            child_session_id,
+            child_session,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ChildHandshakeRollbackGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Mark tearing down synchronously so no concurrent nested `startDebugging` can attach
+        // under this aborted child before asynchronous teardown finishes.
+        self.child_session.mark_tearing_down();
+        let state = Arc::clone(&self.state);
+        let child_id = self.child_session_id.clone();
+        let child_session = Arc::clone(&self.child_session);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if state.teardown_subtree(&child_id, false).await.is_none() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort socket cleanup after aborted child handshake"
+                    )]
+                    let _ = child_session.client.disconnect_and_kill(false).await;
+                }
+            });
+        } else if let Ok(mut sessions) = self.state.sessions.try_lock() {
+            sessions.remove(&self.child_session_id);
+        }
+    }
+}
+
 impl SessionRegistryState {
     /// Build a [`StartDebuggingHandler`] bound via `Weak<SessionRegistryState>` (preventing
     /// reference cycles) for `parent_session_id`.
@@ -222,12 +278,16 @@ impl SessionRegistryState {
 
         // Register the child under the parent before the child handshake so any nested
         // `startDebugging` from the child resolves cleanly against the tree.
-        {
+        let rollback = {
             let mut sessions = self.sessions.lock().await;
             let starting = self.starting_parents.lock().await;
             let parent_present = sessions.contains_key(&parent.dap_session_id)
                 || starting.contains_key(&parent.dap_session_id);
-            if parent.is_tearing_down() || root.is_tearing_down() || !parent_present {
+            if parent.is_tearing_down()
+                || root.is_tearing_down()
+                || !parent_present
+                || !parent.client.is_open()
+            {
                 drop(starting);
                 drop(sessions);
                 drop(guard);
@@ -247,7 +307,12 @@ impl SessionRegistryState {
                 .await
                 .push(child_session_id.clone());
             guard.disarm();
-        }
+            ChildHandshakeRollbackGuard::new(
+                Arc::clone(self),
+                child_session_id.clone(),
+                Arc::clone(&child_session),
+            )
+        };
 
         let handshake = self
             .start_child_debuggee(
@@ -257,6 +322,7 @@ impl SessionRegistryState {
                 Value::Object(config_obj),
             )
             .await;
+        rollback.disarm();
         if let Err(error) = handshake {
             drop(self.teardown_subtree(&child_session_id, false).await);
             return Err(error);

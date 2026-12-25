@@ -431,3 +431,70 @@ fn private_unix_socket_directory_enforces_owner_only_mode_and_cleans_up() {
     assert!(!sock.exists(), "socket file must be cleaned up");
     assert!(!dir.exists(), "private socket directory must be cleaned up");
 }
+
+#[test]
+fn parse_announced_port_ignores_timestamps_trailing_colons_and_non_word_substrings() {
+    use super::transport::parse_announced_port;
+
+    assert_eq!(
+        parse_announced_port("[12:34:56] Listening on port 45678\n"),
+        Some(45678)
+    );
+    assert_eq!(
+        parse_announced_port("Listening at 127.0.0.1:45678 (pid: 9999)\n"),
+        Some(45678)
+    );
+    assert_eq!(
+        parse_announced_port("[12:34:56] Listening at [::1]:45678 (pid: 9999)\n"),
+        Some(45678)
+    );
+    assert_eq!(
+        parse_announced_port("[12:34:56] Listening on 10.0.0.5:45678 (pid: 9999)\n"),
+        Some(45678)
+    );
+    assert_eq!(
+        parse_announced_port("[12:34:56] Listening on port: 45678 (pid: 9999)\n"),
+        Some(45678)
+    );
+    assert_eq!(
+        parse_announced_port("[12:34:56] Server ready (pid: 9999)\n"),
+        None
+    );
+    assert_eq!(parse_announced_port("report: 1234 listening\n"), None);
+    assert_eq!(parse_announced_port("Listening on port 123abc\n"), None);
+    assert_eq!(parse_announced_port("Listening on port 12.34\n"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn owned_unix_socket_refuses_directory_swap_during_verify_and_cleanup() {
+    let victim = tempfile::tempdir().expect("victim tempdir");
+    let victim_file = victim.path().join("s.sock");
+    std::fs::write(&victim_file, b"keep-me").expect("write victim file");
+
+    let owned = transport::allocate_private_socket_dir().expect("allocate private socket dir");
+    let dir = owned.dir().to_path_buf();
+    owned
+        .verify_dir_identity("connect_dap_unix_socket")
+        .expect("freshly allocated dir must verify");
+
+    // Simulate an attacker swapping the directory with a symlink to `victim`.
+    std::fs::remove_dir(&dir).expect("remove allocated dir");
+    std::os::unix::fs::symlink(victim.path(), &dir).expect("swap symlink");
+
+    let verify_err = owned
+        .verify_dir_identity("connect_dap_unix_socket")
+        .expect_err("swapped symlink dir must fail verification");
+    assert!(
+        matches!(verify_err, DapError::CapabilityDenied { .. }),
+        "unexpected error: {verify_err:?}"
+    );
+
+    // Cleanup must refuse to follow the symlink and leave victim untouched.
+    owned.cleanup();
+    assert!(
+        victim_file.exists(),
+        "cleanup must never unlink files inside a swapped symlink target"
+    );
+    std::fs::remove_file(&dir).expect("remove test symlink");
+}

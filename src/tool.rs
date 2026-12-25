@@ -41,8 +41,9 @@ use crate::{
         DebugAction, DebugActionClassification, WORKSPACE_ROOT_HANDLE,
         authorize_confined_socket_from_specs, authorize_confined_socket_with_kernel,
         authorize_debug_action_from_specs, authorize_debug_action_with_kernel,
-        authorize_unconfined_action_with_kernel, authorizes_program_handle_for_action,
-        confined_socket_kernel_capability_set, unconfined_kernel_capability_set,
+        authorize_network_connect_origins_from_specs, authorize_unconfined_action_with_kernel,
+        authorizes_program_handle_for_action, confined_socket_kernel_capability_set,
+        unconfined_kernel_capability_set,
     },
     session::{DapExecutionMode, DapSessionManager},
     types::DapTransport,
@@ -596,11 +597,42 @@ fn static_handle(id: &str) -> ResourceHandleId {
 }
 
 fn format_tcp_origin(host: &str, port: u16) -> String {
+    let host = host.trim();
     if host.contains(':') && !host.starts_with('[') {
         format!("tcp://[{host}]:{port}")
     } else {
         format!("tcp://{host}:{port}")
     }
+}
+
+/// Canonical TCP `NetworkConnect` origins required by a `launch`/`attach` invocation, shared by
+/// both [`Tool::invocation_capabilities`] and [`Tool::execute`] so declared origins are always
+/// enforced fail-closed.
+fn required_tcp_origins(
+    action: DebugAction,
+    input: &DapToolInput,
+    transport: Option<&DapTransport>,
+) -> Vec<String> {
+    let mut origins = Vec::new();
+    if let Some(DapTransport::Tcp {
+        host,
+        port: Some(port),
+        ..
+    }) = transport
+    {
+        origins.push(format_tcp_origin(host, *port));
+    }
+    if let (DebugAction::Attach, Some(port)) = (action, input.port) {
+        let host = input.host.as_deref().unwrap_or("127.0.0.1");
+        let attach_origin = format_tcp_origin(host, port);
+        if !origins
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&attach_origin))
+        {
+            origins.push(attach_origin);
+        }
+    }
+    origins
 }
 
 #[async_trait]
@@ -738,22 +770,9 @@ impl Tool for DapTool {
                 }
             }
         }
-        if let Some(DapTransport::Tcp {
-            host,
-            port: Some(port),
-            ..
-        }) = launch_transport
-        {
+        for origin in required_tcp_origins(input.action, &input, launch_transport.as_ref()) {
             capabilities.push(CapabilitySpec::NetworkConnect {
-                origin: format_tcp_origin(&host, port),
-                protocol: NetworkProtocol::Tcp,
-                redirect_policy: RedirectPolicy::DenyAll,
-            });
-        }
-        if let (DebugAction::Attach, Some(port)) = (input.action, input.port) {
-            let host = input.host.as_deref().unwrap_or("127.0.0.1");
-            capabilities.push(CapabilitySpec::NetworkConnect {
-                origin: format_tcp_origin(host, port),
+                origin,
                 protocol: NetworkProtocol::Tcp,
                 redirect_policy: RedirectPolicy::DenyAll,
             });
@@ -807,6 +826,17 @@ impl Tool for DapTool {
                 self.authorize_unconfined_action(&invocation, input.action)?;
             } else {
                 self.authorize_confined_transport(&invocation, input.action, &transport)?;
+            }
+            let tcp_origins = required_tcp_origins(input.action, &input, Some(&transport));
+            if !tcp_origins.is_empty()
+                && (self.config.require_invocation_grants
+                    || !invocation.granted_capabilities.is_empty())
+            {
+                authorize_network_connect_origins_from_specs(
+                    input.action,
+                    &tcp_origins,
+                    &invocation.granted_capabilities,
+                )?;
             }
             if input.program.is_some() || input.cwd.is_some() {
                 let workspace = self.root.as_ref().ok_or_else(|| {

@@ -2,16 +2,8 @@
 //! alongside stdio.
 
 #[cfg(unix)]
-use std::{
-    collections::hash_map::RandomState,
-    fs::{DirBuilder, File, Metadata, Permissions},
-    hash::{BuildHasher, Hasher},
-    io::Read,
-    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-    time::SystemTime,
-};
+mod unix_socket;
+
 use std::{
     io::ErrorKind,
     net::{SocketAddr, TcpListener},
@@ -19,8 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     net::TcpStream,
@@ -28,6 +18,13 @@ use tokio::{
     task::AbortHandle,
 };
 
+#[cfg(unix)]
+pub use self::unix_socket::validate_unix_socket_path;
+#[cfg(unix)]
+pub(super) use self::unix_socket::{
+    OwnedUnixSocket, allocate_private_socket_dir, connect_unix_stream,
+    reject_existing_unix_socket_symlink, wait_for_unix_adapter_and_connect,
+};
 use super::SupervisedAdapterProcess;
 use crate::error::DapError;
 
@@ -48,19 +45,6 @@ const EXIT_REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Sliding window cap while scanning adapter stdout for a TCP listening port banner.
 const MAX_STDOUT_BANNER_BYTES: usize = 4096;
-
-/// Conservative maximum byte length for a Unix domain socket path (`sun_path` is 104 bytes on
-/// macOS and 108 bytes on Linux).
-#[cfg(unix)]
-const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
-
-/// Maximum atomic `mkdir` attempts when allocating a private `0700` temporary Unix socket
-/// directory (`CS-37`).
-#[cfg(unix)]
-const MAX_PRIVATE_SOCKET_DIR_ATTEMPTS: usize = 16;
-
-#[cfg(unix)]
-static NEXT_TEMP_SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// RAII guard that aborts an auxiliary background task on drop unless disarmed.
 struct AbortOnDrop(Option<AbortHandle>);
@@ -483,354 +467,128 @@ async fn drain_tcp_stdout_for_port<R>(
 /// Extract a TCP listening port announced by common DAP servers such as `codelldb`
 /// (`Listening on port 12345`), `js-debug-adapter` (`Debug server listening at 127.0.0.1:12345`),
 /// or `dlv dap` (`DAP server listening at: 127.0.0.1:12345`).
+///
+/// Ignores error lines, bracketed timestamps (`[12:34:56]`), and unrelated trailing labels
+/// (`(pid: 9999)`).
 pub(super) fn parse_announced_port(banner: &str) -> Option<u16> {
     for line in banner.lines() {
         let lower = line.to_ascii_lowercase();
         if lower.contains("error") || lower.contains("failed") || lower.contains("already in use") {
             continue;
         }
-        if let Some((_, after_colon)) = line.rsplit_once(':') {
-            if let Some(port) = leading_u16(after_colon.trim()) {
-                if lower.contains("listen")
-                    || lower.contains("127.0.0.1")
-                    || lower.contains("localhost")
-                {
-                    return Some(port);
-                }
-            }
+        if let Some(port) = find_known_host_port(&lower) {
+            return Some(port);
         }
-        if let Some(idx) = lower.find("port") {
-            if let Some(rest) = line.get(idx.saturating_add(4)..) {
-                let digits_start = rest.trim_start_matches([' ', ':', '=']);
-                if let Some(port) = leading_u16(digits_start) {
-                    return Some(port);
-                }
+        if let Some(port) = find_port_keyword_value(&lower) {
+            return Some(port);
+        }
+        if lower.contains("listen") {
+            if let Some(port) = find_ipv4_port(&lower) {
+                return Some(port);
             }
         }
     }
     None
 }
 
-fn leading_u16(text: &str) -> Option<u16> {
+fn find_known_host_port(lower: &str) -> Option<u16> {
+    const HOSTS: &[&str] = &["127.0.0.1:", "localhost:", "[::1]:", "0.0.0.0:", "[::]:"];
+    let mut best: Option<(usize, u16)> = None;
+    for host in HOSTS {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = lower.get(search_from..).and_then(|slice| slice.find(host)) {
+            let abs_idx = search_from.saturating_add(rel_idx);
+            let boundary_ok = abs_idx == 0
+                || lower
+                    .as_bytes()
+                    .get(abs_idx.saturating_sub(1))
+                    .is_some_and(|&byte| {
+                        !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+                    });
+            let after_idx = abs_idx.saturating_add(host.len());
+            if boundary_ok {
+                if let Some(port) = lower.get(after_idx..).and_then(leading_u16_token) {
+                    if best.is_none_or(|(best_idx, _)| abs_idx < best_idx) {
+                        best = Some((abs_idx, port));
+                    }
+                }
+            }
+            search_from = after_idx;
+        }
+    }
+    best.map(|(_, port)| port)
+}
+
+fn find_port_keyword_value(lower: &str) -> Option<u16> {
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = lower
+        .get(search_from..)
+        .and_then(|slice| slice.find("port"))
+    {
+        let abs_idx = search_from.saturating_add(rel_idx);
+        let after_word = abs_idx.saturating_add(4);
+        let left_ok = abs_idx == 0
+            || bytes
+                .get(abs_idx.saturating_sub(1))
+                .is_some_and(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_'));
+        let right_ok = bytes
+            .get(after_word)
+            .is_none_or(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_'));
+        if left_ok && right_ok {
+            if let Some(rest) = lower.get(after_word..) {
+                let after_ws = rest.trim_start_matches([' ', '\t']);
+                let digits_start = after_ws
+                    .strip_prefix(':')
+                    .or_else(|| after_ws.strip_prefix('='))
+                    .unwrap_or(after_ws)
+                    .trim_start_matches([' ', '\t']);
+                if let Some(port) = leading_u16_token(digits_start) {
+                    return Some(port);
+                }
+            }
+        }
+        search_from = after_word;
+    }
+    None
+}
+
+fn find_ipv4_port(lower: &str) -> Option<u16> {
+    for raw_token in lower.split_whitespace() {
+        let token = raw_token.trim_matches(|ch: char| {
+            matches!(ch, '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\'' | '.')
+        });
+        let Some((host_part, port_part)) = token.rsplit_once(':') else {
+            continue;
+        };
+        if host_part.parse::<std::net::Ipv4Addr>().is_ok() {
+            if let Some(port) = leading_u16_token(port_part) {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
+fn leading_u16_token(text: &str) -> Option<u16> {
     let digit_len = text.bytes().take_while(u8::is_ascii_digit).count();
     if digit_len == 0 {
         return None;
     }
+    let tail = text.get(digit_len..).unwrap_or("");
+    if let Some(&next_byte) = tail.as_bytes().first() {
+        if next_byte.is_ascii_alphanumeric() || matches!(next_byte, b'_' | b':' | b'-') {
+            return None;
+        }
+        if next_byte == b'.'
+            && tail
+                .as_bytes()
+                .get(1)
+                .is_some_and(u8::is_ascii_alphanumeric)
+        {
+            return None;
+        }
+    }
     let digits = text.get(..digit_len)?;
     digits.parse::<u16>().ok().filter(|&port| port >= 1)
-}
-
-/// Validate a Unix domain socket path before binding or connecting.
-#[cfg(unix)]
-pub fn validate_unix_socket_path(path: &Path) -> Result<(), DapError> {
-    let raw = path.as_os_str().to_string_lossy();
-    if raw.trim().is_empty() {
-        return Err(DapError::InvalidArgument(
-            "Unix domain socket path must not be empty".to_owned(),
-        ));
-    }
-    if raw.contains('\0') {
-        return Err(DapError::InvalidArgument(
-            "Unix domain socket path must not contain NUL bytes".to_owned(),
-        ));
-    }
-    if path.as_os_str().len() > MAX_UNIX_SOCKET_PATH_BYTES {
-        return Err(DapError::InvalidArgument(format!(
-            "Unix domain socket path length ({} bytes) exceeds safe sun_path limit ({MAX_UNIX_SOCKET_PATH_BYTES} bytes)",
-            path.as_os_str().len()
-        )));
-    }
-    Ok(())
-}
-
-/// Owned private `0700` temporary directory holding a single Unix domain socket created for a
-/// spawned adapter, removed together with its socket on disconnect or [`Drop`].
-#[cfg(unix)]
-pub(super) struct OwnedUnixSocket {
-    dir: PathBuf,
-    socket_path: PathBuf,
-}
-
-#[cfg(unix)]
-impl OwnedUnixSocket {
-    #[cfg(test)]
-    pub(super) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    pub(super) fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
-
-    pub(super) fn cleanup(&self) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort cleanup of a temporary socket file that may already be removed"
-        )]
-        let _ = std::fs::remove_file(&self.socket_path);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort cleanup of a private temporary socket directory"
-        )]
-        let _ = std::fs::remove_dir(&self.dir);
-    }
-}
-
-/// Allocate an unpredictable `0700` private temporary directory and socket path inside it (never
-/// placing sockets directly in world-writable `/tmp`).
-#[cfg(unix)]
-pub(super) fn allocate_private_socket_dir() -> Result<OwnedUnixSocket, DapError> {
-    let sample_suffix = Path::new("odap-0123456789ab").join("s.sock");
-    let temp_base = std::env::temp_dir();
-    let base_dir = if temp_base.join(&sample_suffix).as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES
-    {
-        temp_base
-    } else {
-        PathBuf::from("/tmp")
-    };
-
-    for _ in 0..MAX_PRIVATE_SOCKET_DIR_ATTEMPTS {
-        let token = random_socket_dir_token() & 0x0000_ffff_ffff_ffff;
-        let dir = base_dir.join(format!("odap-{token:012x}"));
-        let socket_path = dir.join("s.sock");
-        validate_unix_socket_path(&socket_path)?;
-
-        match DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => {
-                if let Err(error) = std::fs::set_permissions(&dir, Permissions::from_mode(0o700)) {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort cleanup after failing to tighten private socket directory permissions"
-                    )]
-                    let _ = std::fs::remove_dir(&dir);
-                    return Err(DapError::Io(format!(
-                        "failed setting 0700 permissions on private Unix socket directory `{}`: {error}",
-                        dir.display()
-                    )));
-                }
-                let meta = std::fs::symlink_metadata(&dir).map_err(|error| {
-                    DapError::Io(format!(
-                        "failed verifying private Unix socket directory `{}`: {error}",
-                        dir.display()
-                    ))
-                })?;
-                if meta.file_type().is_symlink()
-                    || !meta.is_dir()
-                    || (meta.permissions().mode() & 0o077) != 0
-                {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort cleanup after refusing unexpected private socket directory metadata"
-                    )]
-                    let _ = std::fs::remove_dir(&dir);
-                    return Err(DapError::Io(format!(
-                        "private Unix socket directory `{}` failed 0700 ownership verification",
-                        dir.display()
-                    )));
-                }
-                return Ok(OwnedUnixSocket { dir, socket_path });
-            }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(DapError::Io(format!(
-                    "failed creating private 0700 Unix socket directory `{}`: {error}",
-                    dir.display()
-                )));
-            }
-        }
-    }
-
-    Err(DapError::Io(
-        "exhausted retries allocating private 0700 Unix socket directory".to_owned(),
-    ))
-}
-
-#[cfg(unix)]
-fn random_socket_dir_token() -> u64 {
-    let mut bytes = [0u8; 8];
-    if let Ok(mut urandom) = File::open("/dev/urandom") {
-        if urandom.read_exact(&mut bytes).is_ok() {
-            return u64::from_le_bytes(bytes);
-        }
-    }
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u32(std::process::id());
-    hasher.write_u64(NEXT_TEMP_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed));
-    if let Ok(since_epoch) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
-        hasher.write_u128(since_epoch.as_nanos());
-    }
-    hasher.finish()
-}
-
-/// Reject a pre-existing symlink at `path` before spawning a Unix-socket DAP adapter.
-#[cfg(unix)]
-pub(super) fn reject_existing_unix_socket_symlink(path: &Path) -> Result<(), DapError> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(DapError::CapabilityDenied {
-                action: "spawn_dap_unix_socket".to_owned(),
-                reason: format!(
-                    "refusing to use symlink at DAP Unix socket path `{}`",
-                    path.display()
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Verify via `lstat` (`symlink_metadata`) that `path` is a real Unix domain socket (never a
-/// symlink or non-socket file) so the host never follows an adapter-controlled symlink to an
-/// arbitrary host Unix service.
-#[cfg(unix)]
-fn verify_real_unix_socket(path: &Path) -> Result<Metadata, DapError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|error| {
-        DapError::Io(format!(
-            "failed inspecting DAP Unix socket `{}`: {error}",
-            path.display()
-        ))
-    })?;
-    verify_unix_socket_metadata(path, &meta)?;
-    Ok(meta)
-}
-
-#[cfg(unix)]
-fn verify_unix_socket_metadata(path: &Path, meta: &Metadata) -> Result<(), DapError> {
-    if meta.file_type().is_symlink() {
-        return Err(DapError::CapabilityDenied {
-            action: "connect_dap_unix_socket".to_owned(),
-            reason: format!(
-                "refusing to follow symlink at DAP Unix socket path `{}`",
-                path.display()
-            ),
-        });
-    }
-    if !meta.file_type().is_socket() {
-        return Err(DapError::CapabilityDenied {
-            action: "connect_dap_unix_socket".to_owned(),
-            reason: format!(
-                "DAP Unix socket path `{}` is not a Unix domain socket",
-                path.display()
-            ),
-        });
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn verify_same_unix_socket(path: &Path, before: &Metadata) -> Result<(), DapError> {
-    let after = verify_real_unix_socket(path)?;
-    if before.dev() != after.dev() || before.ino() != after.ino() {
-        return Err(DapError::CapabilityDenied {
-            action: "connect_dap_unix_socket".to_owned(),
-            reason: format!(
-                "DAP Unix socket `{}` changed identity during connect; refusing connection",
-                path.display()
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// Connect directly to an existing Unix domain socket DAP server, refusing symlinks and
-/// non-socket files fail-closed.
-#[cfg(unix)]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "connect timeouts are far below u64::MAX milliseconds"
-)]
-pub(super) async fn connect_unix_stream(
-    path: &Path,
-    timeout: Duration,
-) -> Result<UnixStream, DapError> {
-    validate_unix_socket_path(path)?;
-    let before = verify_real_unix_socket(path)?;
-    let stream = tokio::time::timeout(timeout, UnixStream::connect(path))
-        .await
-        .map_err(|_elapsed| DapError::Timeout {
-            command: format!("unix:connect({})", path.display()),
-            timeout_ms: timeout.as_millis() as u64,
-        })?
-        .map_err(|error| {
-            DapError::Io(format!(
-                "failed connecting DAP Unix socket `{}`: {error}",
-                path.display()
-            ))
-        })?;
-    if let Err(error) = verify_same_unix_socket(path, &before) {
-        drop(stream);
-        return Err(error);
-    }
-    Ok(stream)
-}
-
-/// Wait for a spawned Unix-socket DAP adapter to bind a real socket at `path` (refusing symlinks
-/// and non-socket files) and establish a connection, failing fast if the child exits first.
-#[cfg(unix)]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "socket readiness timeouts are far below u64::MAX milliseconds"
-)]
-pub(super) async fn wait_for_unix_adapter_and_connect(
-    path: &Path,
-    process: &SupervisedAdapterProcess,
-    timeout: Duration,
-) -> Result<UnixStream, DapError> {
-    validate_unix_socket_path(path)?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(exit_desc) = process.try_wait_exited().await {
-            return Err(DapError::TransportClosed(format!(
-                "Unix-socket DAP adapter {exit_desc} before accepting connections on `{}`",
-                path.display()
-            )));
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(DapError::Timeout {
-                command: format!("unix:connect({})", path.display()),
-                timeout_ms: timeout.as_millis() as u64,
-            });
-        }
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                verify_unix_socket_metadata(path, &meta)?;
-                let attempt_timeout = remaining.min(Duration::from_secs(2));
-                if let Ok(Ok(stream)) =
-                    tokio::time::timeout(attempt_timeout, UnixStream::connect(path)).await
-                {
-                    if let Err(error) = verify_same_unix_socket(path, &meta) {
-                        drop(stream);
-                        return Err(error);
-                    }
-                    if let Some(exit_desc) = process.try_wait_exited().await {
-                        drop(stream);
-                        return Err(DapError::TransportClosed(format!(
-                            "Unix-socket DAP adapter {exit_desc}; refusing connection to `{}`",
-                            path.display()
-                        )));
-                    }
-                    return Ok(stream);
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => {
-                if let Some(exit_desc) = wait_briefly_for_exit(process).await {
-                    return Err(DapError::TransportClosed(format!(
-                        "Unix-socket DAP adapter {exit_desc} before accepting connections on `{}`",
-                        path.display()
-                    )));
-                }
-                return Err(DapError::Io(format!(
-                    "failed inspecting DAP Unix socket `{}`: {error}",
-                    path.display()
-                )));
-            }
-        }
-        let sleep_for =
-            SOCKET_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
-        if !sleep_for.is_zero() {
-            tokio::time::sleep(sleep_for).await;
-        }
-    }
 }

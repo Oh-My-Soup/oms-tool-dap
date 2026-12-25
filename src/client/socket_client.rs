@@ -32,6 +32,10 @@ struct OwnedSocketGuard(Option<OwnedUnixSocket>);
 
 #[cfg(unix)]
 impl OwnedSocketGuard {
+    fn as_ref(&self) -> Option<&OwnedUnixSocket> {
+        self.0.as_ref()
+    }
+
     fn take(mut self) -> Option<OwnedUnixSocket> {
         self.0.take()
     }
@@ -438,18 +442,24 @@ impl DapClient {
         }
         let process = SupervisedAdapterProcess::CleanEnv(tree_slot);
         let ready_timeout = config.request_timeout.min(DEFAULT_SOCKET_READY_TIMEOUT);
-        let stream =
-            match wait_for_unix_adapter_and_connect(&socket_path, &process, ready_timeout).await {
-                Ok(connected) => connected,
-                Err(error) => {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort cleanup so failed UDS spawn never orphans the adapter"
-                    )]
-                    let _ = process.kill().await;
-                    return Err(error);
-                }
-            };
+        let stream = match wait_for_unix_adapter_and_connect(
+            &socket_path,
+            owned_guard.as_ref(),
+            &process,
+            ready_timeout,
+        )
+        .await
+        {
+            Ok(connected) => connected,
+            Err(error) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup so failed UDS spawn never orphans the adapter"
+                )]
+                let _ = process.kill().await;
+                return Err(error);
+            }
+        };
         let (reader, writer) = stream.into_split();
         Ok(Self::from_parts(
             adapter_name,

@@ -760,3 +760,205 @@ async fn child_breakpoint_replay_omits_unset_optional_fields_instead_of_null() {
     assert_eq!(data_typed.get("condition"), Some(&json!("v != 0")));
     assert_eq!(data_typed.get("hitCondition"), Some(&json!("1")));
 }
+
+#[tokio::test]
+async fn aborted_start_debugging_mid_handshake_rolls_back_child_session_and_closes_socket() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use crate::framing::encode_dap_frame;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mgr = DapSessionManager::new(
+        tmp.path(),
+        DapClientConfig::for_workspace(tmp.path()),
+        DapExecutionMode::CleanEnvProcess,
+    )
+    .expect("session manager");
+
+    // Local TCP listener playing both the parent DAP server and the child reconnect endpoint.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp listener");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let (parent_client_res, parent_accept_res) = tokio::join!(
+        DapClient::connect_tcp(
+            "fake-tcp",
+            "127.0.0.1",
+            port,
+            false,
+            None,
+            DapClientConfig::for_workspace(tmp.path()),
+        ),
+        listener.accept(),
+    );
+    let parent_client = Arc::new(parent_client_res.expect("connect parent tcp"));
+    let (mut parent_server_sock, _) = parent_accept_res.expect("accept parent tcp");
+
+    parent_client.set_start_debugging_handler(
+        mgr.state
+            .make_start_debugging_handler("parent-abort-test".to_owned()),
+    );
+    let parent = Arc::new(ManagedDapSession {
+        dap_session_id: "parent-abort-test".to_owned(),
+        owner_oms_session: CALLER,
+        adapter_name: "fake-tcp".to_owned(),
+        cwd: tmp.path().to_path_buf(),
+        program: None,
+        client: Arc::clone(&parent_client),
+        parent_session_id: None,
+        root_session_id: "parent-abort-test".to_owned(),
+        depth: 0,
+        child_session_ids: Mutex::new(Vec::new()),
+        pending_children: AtomicUsize::new(0),
+        tearing_down: AtomicBool::new(false),
+        source_breakpoints: Mutex::new(BTreeMap::new()),
+        function_breakpoints: Mutex::new(Vec::new()),
+        instruction_breakpoints: Mutex::new(Vec::new()),
+        data_breakpoints: Mutex::new(Vec::new()),
+        tree_breakpoint_change: Arc::new(Mutex::new(())),
+        ready_for_breakpoints: AtomicBool::new(true),
+    });
+    mgr.register_session(&parent)
+        .await
+        .expect("register parent");
+
+    // Send a reverse `startDebugging` request from the parent adapter.
+    let rev_req = DapWireMessage::Request {
+        seq: 1,
+        command: "startDebugging".to_owned(),
+        arguments: Some(json!({
+            "request": "attach",
+            "configuration": { "name": "hung-child" }
+        })),
+    };
+    let encoded = encode_dap_frame(&rev_req, 64 * 1024).expect("encode reverse request");
+    parent_server_sock
+        .write_all(&encoded)
+        .await
+        .expect("send startDebugging");
+
+    // Accept the child connection and read its `initialize` frame without replying, pinning
+    // `handle_start_debugging` inside `start_child_debuggee` AFTER child insertion.
+    let (mut child_server_sock, _) = tokio::time::timeout(DEADLINE, listener.accept())
+        .await
+        .expect("accept child tcp timeout")
+        .expect("accept child tcp");
+    let mut init_buf = [0u8; 512];
+    let n_read = tokio::time::timeout(DEADLINE, child_server_sock.read(&mut init_buf))
+        .await
+        .expect("read child initialize timeout")
+        .expect("read child initialize");
+    assert!(n_read > 0, "expected child initialize request");
+
+    // Confirm the child session is registered while mid-handshake.
+    let wait_inserted = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if mgr.list_sessions(CALLER).await.len() == 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_inserted,
+            "child session was not inserted before handshake"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Abruptly close the parent TCP stream (EOF) -> aborts in-flight `startDebugging` task!
+    drop(parent_server_sock);
+
+    // Rollback guard must remove the child session from `sessions` and `parent.child_session_ids`.
+    let wait_cleaned = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let listed = mgr.list_sessions(CALLER).await;
+        let child_ids = parent.child_session_ids.lock().await.clone();
+        if listed.len() == 1 && child_ids.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_cleaned,
+            "zombie child session survived parent EOF: listed={listed:?}, child_ids={child_ids:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The child TCP socket must also be closed (EOF observed on peer read, no socket leak).
+    let mut drain = [0u8; 256];
+    let eof_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = eof_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "child socket was not closed on rollback"
+        );
+        match tokio::time::timeout(remaining, child_server_sock.read(&mut drain)).await {
+            Ok(Ok(0) | Err(_)) => break,
+            Ok(Ok(_)) => {}
+            Err(elapsed) => panic!("timed out waiting for child socket EOF: {elapsed}"),
+        }
+    }
+
+    mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn shutdown_all_prevents_concurrent_starting_session_from_resurrecting() {
+    let mgr = manager();
+    let session = Arc::new(ManagedDapSession {
+        dap_session_id: "raced-start".to_owned(),
+        owner_oms_session: CALLER,
+        adapter_name: "fake".to_owned(),
+        cwd: PathBuf::from("/"),
+        program: None,
+        client: Arc::new(DapClient::without_adapter(false)),
+        parent_session_id: None,
+        root_session_id: "raced-start".to_owned(),
+        depth: 0,
+        child_session_ids: Mutex::new(Vec::new()),
+        pending_children: AtomicUsize::new(0),
+        tearing_down: AtomicBool::new(false),
+        source_breakpoints: Mutex::new(BTreeMap::new()),
+        function_breakpoints: Mutex::new(Vec::new()),
+        instruction_breakpoints: Mutex::new(Vec::new()),
+        data_breakpoints: Mutex::new(Vec::new()),
+        tree_breakpoint_change: Arc::new(Mutex::new(())),
+        ready_for_breakpoints: AtomicBool::new(true),
+    });
+
+    // Simulate an in-flight `start_session` entry in `starting_parents`.
+    mgr.state
+        .starting_parents
+        .lock()
+        .await
+        .insert(session.dap_session_id.clone(), Arc::clone(&session));
+
+    // Concurrent `shutdown_all()` marks tearing_down, drains `starting_parents`, and kills adapter.
+    mgr.shutdown_all().await;
+    assert!(session.is_tearing_down());
+
+    // Neither `register_starting_session` nor `register_session` may resurrect the killed session!
+    let start_err = mgr
+        .register_starting_session(&session)
+        .await
+        .expect_err("register_starting_session must reject torn-down session");
+    assert!(
+        matches!(start_err, DapError::TransportClosed(_)),
+        "unexpected error: {start_err:?}"
+    );
+    let direct_err = mgr
+        .register_session(&session)
+        .await
+        .expect_err("register_session must reject torn-down session");
+    assert!(
+        matches!(direct_err, DapError::TransportClosed(_)),
+        "unexpected error: {direct_err:?}"
+    );
+    assert_eq!(
+        mgr.list_sessions(CALLER).await,
+        [] as [crate::types::DapSessionSummary; 0]
+    );
+    assert_eq!(*mgr.state.active_by_owner.lock().await, BTreeMap::new());
+}

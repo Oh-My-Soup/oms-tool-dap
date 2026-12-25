@@ -580,7 +580,7 @@ impl DapSessionManager {
                 start.first_stop,
             )
             .await?;
-            self.register_session(&session).await
+            self.register_starting_session(&session).await
         };
         if let Err(error) = started.await {
             {
@@ -653,25 +653,75 @@ impl DapSessionManager {
         Ok(())
     }
 
-    /// Make the session known and active. Another call may have taken its ID during the start.
+    /// Make the session known and active. Another call may have taken its ID during the start,
+    /// or `shutdown_all()` may have torn it down concurrently.
+    #[cfg(test)]
     pub(super) async fn register_session(
         &self,
         session: &Arc<ManagedDapSession>,
     ) -> Result<(), DapError> {
-        let mut sessions = self.state.sessions.lock().await;
-        let mut starting = self.state.starting_parents.lock().await;
-        if sessions.contains_key(&session.dap_session_id) {
-            return Err(session_exists(&session.dap_session_id));
+        self.register_session_inner(session, false).await
+    }
+
+    /// Promote a session from `starting_parents` into `sessions`, refusing to resurrect a session
+    /// that `shutdown_all()` concurrently drained or marked as tearing down.
+    async fn register_starting_session(
+        &self,
+        session: &Arc<ManagedDapSession>,
+    ) -> Result<(), DapError> {
+        self.register_session_inner(session, true).await
+    }
+
+    async fn register_session_inner(
+        &self,
+        session: &Arc<ManagedDapSession>,
+        require_starting_entry: bool,
+    ) -> Result<(), DapError> {
+        {
+            let mut sessions = self.state.sessions.lock().await;
+            let mut starting = self.state.starting_parents.lock().await;
+            if session.is_tearing_down() {
+                return Err(DapError::TransportClosed(format!(
+                    "DAP session `{}` was shut down during startup",
+                    session.dap_session_id
+                )));
+            }
+            if require_starting_entry {
+                let removed = starting.remove(&session.dap_session_id);
+                let matches_starting = removed
+                    .as_ref()
+                    .is_some_and(|entry| Arc::ptr_eq(entry, session));
+                if !matches_starting {
+                    if let Some(other) = removed {
+                        starting.insert(other.dap_session_id.clone(), other);
+                    }
+                    return Err(DapError::TransportClosed(format!(
+                        "DAP session `{}` was shut down during startup",
+                        session.dap_session_id
+                    )));
+                }
+            } else {
+                starting.remove(&session.dap_session_id);
+            }
+            if sessions.contains_key(&session.dap_session_id) {
+                return Err(session_exists(&session.dap_session_id));
+            }
+            sessions.insert(session.dap_session_id.clone(), Arc::clone(session));
         }
-        sessions.insert(session.dap_session_id.clone(), Arc::clone(session));
-        starting.remove(&session.dap_session_id);
-        drop(starting);
-        drop(sessions);
-        self.state
-            .active_by_owner
-            .lock()
-            .await
-            .insert(session.owner_oms_session, session.dap_session_id.clone());
+
+        // Only update `active_by_owner` while verifying (in `active_by_owner` -> `sessions` lock
+        // order, matching `teardown_subtree`) that `session` was not concurrently torn down.
+        let mut active = self.state.active_by_owner.lock().await;
+        let still_live = {
+            let sessions = self.state.sessions.lock().await;
+            !session.is_tearing_down()
+                && sessions
+                    .get(&session.dap_session_id)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, session))
+        };
+        if still_live {
+            active.insert(session.owner_oms_session, session.dap_session_id.clone());
+        }
         Ok(())
     }
 
@@ -797,18 +847,17 @@ impl DapSessionManager {
     pub async fn shutdown_all(&self) {
         let drained: Vec<Arc<ManagedDapSession>> = {
             let mut guard = self.state.sessions.lock().await;
-            let list: Vec<Arc<ManagedDapSession>> = guard.values().cloned().collect();
-            guard.clear();
             let mut starting = self.state.starting_parents.lock().await;
-            let mut all = list;
+            let mut all: Vec<Arc<ManagedDapSession>> = guard.values().cloned().collect();
             all.extend(starting.values().cloned());
+            for session in &all {
+                session.mark_tearing_down();
+            }
+            guard.clear();
             starting.clear();
             all
         };
         self.state.active_by_owner.lock().await.clear();
-        for session in &drained {
-            session.mark_tearing_down();
-        }
         // At the same time, because each adapter may need a moment to end.
         let mut shutdowns = JoinSet::new();
         for session in drained {

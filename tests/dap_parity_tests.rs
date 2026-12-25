@@ -3208,3 +3208,229 @@ fn adapter_registry_rejects_traversal_root_markers_and_ignores_symlink_markers()
         );
     }
 }
+
+#[tokio::test]
+async fn tcp_attach_and_fixed_port_transport_enforce_network_connect_origin_grants() {
+    use oms_contracts::{HOST_FILESYSTEM_HANDLE, NetworkProtocol, RedirectPolicy};
+    use oms_tool_dap::{DAP_ADAPTER_PROGRAM_HANDLE, WORKSPACE_ROOT_HANDLE};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+
+    let ws_read = CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).expect("handle"),
+        subpath: None,
+        constraints: FsConstraints::default(),
+    };
+    let net_spawn = CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![
+            ResourceHandleId::new(DAP_ADAPTER_PROGRAM_HANDLE).expect("handle"),
+        ],
+        allow_network: true,
+    };
+    let host_write = CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new(HOST_FILESYSTEM_HANDLE).expect("handle"),
+        subpath: None,
+        max_write_bytes: None,
+    };
+
+    // 1. Unconfined `attach` with explicit TCP port requires matching `NetworkConnect` origin.
+    let attach_tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter(DebugAdapter {
+                name: "debugpy".to_owned(),
+                program: mock_dap_adapter_bin(),
+                args: Vec::new(),
+                languages: vec!["python".to_owned()],
+                execution_mode: DapExecutionMode::CleanEnvProcess,
+                env: None,
+            })
+            .with_require_invocation_grants(true),
+    );
+    let attach_args = json!({
+        "action": "attach",
+        "adapter": "debugpy",
+        "host": "127.0.0.1",
+        "port": 5678
+    });
+    let session = SessionId::new(710);
+
+    // Missing `NetworkConnect` must fail closed even with full unconfined grants.
+    let missing_net_err = attach_tool
+        .execute(
+            make_invocation(
+                session,
+                1,
+                attach_args.clone(),
+                vec![net_spawn.clone(), host_write.clone(), ws_read.clone()],
+            ),
+            make_ctx(1),
+        )
+        .await
+        .expect_err("attach(port) without NetworkConnect must fail closed");
+    assert!(
+        matches!(
+            &missing_net_err,
+            SdkError::CapabilityDenied(reason)
+                if reason.contains("NetworkConnect") && reason.contains("tcp://127.0.0.1:5678")
+        ),
+        "unexpected error: {missing_net_err:?}"
+    );
+
+    // Wrong port or wrong protocol in `NetworkConnect` must fail closed.
+    let wrong_origin = CapabilitySpec::NetworkConnect {
+        origin: "tcp://127.0.0.1:9999".to_owned(),
+        protocol: NetworkProtocol::Tcp,
+        redirect_policy: RedirectPolicy::DenyAll,
+    };
+    let wrong_proto = CapabilitySpec::NetworkConnect {
+        origin: "tcp://127.0.0.1:5678".to_owned(),
+        protocol: NetworkProtocol::Http,
+        redirect_policy: RedirectPolicy::DenyAll,
+    };
+    for (idx, bad_net) in [wrong_origin, wrong_proto].into_iter().enumerate() {
+        let call_id = u64::try_from(idx).unwrap_or(0).saturating_add(2);
+        let err = attach_tool
+            .execute(
+                make_invocation(
+                    session,
+                    call_id,
+                    attach_args.clone(),
+                    vec![
+                        net_spawn.clone(),
+                        host_write.clone(),
+                        ws_read.clone(),
+                        bad_net,
+                    ],
+                ),
+                make_ctx(call_id),
+            )
+            .await
+            .expect_err("mismatched NetworkConnect grant must fail closed");
+        assert!(
+            matches!(
+                &err,
+                SdkError::CapabilityDenied(reason) if reason.contains("tcp://127.0.0.1:5678")
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    // 2. Fixed-port TCP transport `launch` requires matching `NetworkConnect` origin on execute.
+    let fixed_tcp_tool = DapTool::new(
+        DapToolConfig::new(tmp.path())
+            .with_adapter(DebugAdapter {
+                name: "fixed-tcp".to_owned(),
+                program: mock_dap_adapter_bin(),
+                args: vec!["--tcp-port".to_owned(), "${port}".to_owned()],
+                languages: Vec::new(),
+                execution_mode: ADAPTER_MODE,
+                env: None,
+            })
+            .with_adapter_transport(
+                "fixed-tcp",
+                DapTransport::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: Some(4711),
+                    connect_only: false,
+                    allow_non_loopback: false,
+                },
+            )
+            .with_require_invocation_grants(true),
+    );
+    let launch_args = json!({
+        "action": "launch",
+        "adapter": "fixed-tcp",
+        "program": "app"
+    });
+    let mut base_grants = vec![net_spawn, ws_read];
+    if ADAPTER_MODE == DapExecutionMode::CleanEnvProcess {
+        base_grants.push(host_write);
+    }
+    let fixed_err = fixed_tcp_tool
+        .execute(
+            make_invocation(session, 10, launch_args, base_grants),
+            make_ctx(10),
+        )
+        .await
+        .expect_err("fixed-port TCP launch without NetworkConnect must fail closed");
+    assert!(
+        matches!(
+            &fixed_err,
+            SdkError::CapabilityDenied(reason)
+                if reason.contains("NetworkConnect") && reason.contains("tcp://127.0.0.1:4711")
+        ),
+        "unexpected error: {fixed_err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_connect_and_spawn_reject_symlinked_parent_directories_and_traversal() {
+    use oms_tool_dap::{DapClient, validate_unix_socket_path};
+
+    // Short tempdir path under `/tmp` so sun_path stays well under 100 bytes.
+    let outer = tempfile::Builder::new()
+        .prefix("odap-p-")
+        .tempdir_in("/tmp")
+        .expect("short tempdir");
+    let real_dir = outer.path().join("r");
+    std::fs::create_dir(&real_dir).expect("mkdir real_dir");
+    let real_sock = real_dir.join("s.sock");
+    let _listener =
+        std::os::unix::net::UnixListener::bind(&real_sock).expect("bind real unix socket");
+
+    let link_dir = outer.path().join("l");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink parent dir");
+
+    // 1. Direct `connect_unix_socket` through a symlinked parent directory must fail closed,
+    //    even though the leaf socket file `s.sock` itself is NOT a symlink!
+    let via_symlink_parent = link_dir.join("s.sock");
+    let conn_err = DapClient::connect_unix_socket(
+        "delve",
+        &via_symlink_parent,
+        None,
+        DapClientConfig::for_workspace(outer.path()),
+    )
+    .await
+    .err()
+    .expect("connect_unix_socket through symlinked parent dir must fail closed");
+    assert!(
+        matches!(
+            &conn_err,
+            DapError::CapabilityDenied { reason, .. } if reason.contains("symlink")
+        ),
+        "unexpected error: {conn_err:?}"
+    );
+
+    // 2. `spawn_unix_socket_clean_env` with a symlinked parent directory must fail closed
+    //    before spawning any adapter subprocess!
+    let spawn_via_link = link_dir.join("new.sock");
+    let spawn_err = DapClient::spawn_unix_socket_clean_env(
+        "delve",
+        outer.path(),
+        mock_dap_adapter_bin(),
+        &["--unix-socket".to_owned(), "${socket}".to_owned()],
+        Some(spawn_via_link),
+        None,
+        DapClientConfig::for_workspace(outer.path()),
+    )
+    .await
+    .err()
+    .expect("spawn_unix_socket_clean_env through symlinked parent dir must fail closed");
+    assert!(
+        matches!(
+            &spawn_err,
+            DapError::CapabilityDenied { reason, .. } if reason.contains("symlink")
+        ),
+        "unexpected error: {spawn_err:?}"
+    );
+
+    // 3. `..` traversal components in Unix socket paths are refused by validation.
+    let traversal_err = validate_unix_socket_path(Path::new("/tmp/a/../b/s.sock"))
+        .expect_err(".. traversal in unix socket path must fail");
+    assert!(
+        matches!(&traversal_err, DapError::InvalidArgument(msg) if msg.contains("..")),
+        "unexpected error: {traversal_err:?}"
+    );
+}

@@ -12,7 +12,7 @@ use std::{
 use oms_confinement::{ChildSlot, ConfinementPolicy, RevocableChildren, Revoked, TreeSlot};
 use oms_contracts::{
     ApprovalSeverity, AuthorizationDomain, CapabilitySpec, FsConstraints, HOST_FILESYSTEM_HANDLE,
-    RelativeResourcePath, ResourceHandleId, SchedulingClass, SessionId,
+    NetworkProtocol, RelativeResourcePath, ResourceHandleId, SchedulingClass, SessionId,
 };
 use oms_kernel::{
     AuthorityLayers, CapFlags, CapabilitySet, KernelError, ResourceScope, admit_capability,
@@ -531,6 +531,38 @@ pub(crate) fn authorize_confined_socket_from_specs(
     Ok(())
 }
 
+/// Validate that explicit invocation [`CapabilitySpec`] grants authorize every required TCP
+/// `NetworkConnect` origin declared by `invocation_capabilities()` (e.g. fixed-port TCP transport
+/// or TCP `attach` with `port`).
+pub(crate) fn authorize_network_connect_origins_from_specs(
+    action: DebugAction,
+    required_origins: &[String],
+    granted_specs: &[CapabilitySpec],
+) -> Result<(), DapError> {
+    for expected_origin in required_origins {
+        let matched = granted_specs.iter().any(|spec| {
+            matches!(
+                spec,
+                CapabilitySpec::NetworkConnect {
+                    origin,
+                    protocol: NetworkProtocol::Tcp,
+                    ..
+                } if origin.eq_ignore_ascii_case(expected_origin)
+            )
+        });
+        if !matched {
+            return Err(DapError::CapabilityDenied {
+                action: action.as_str().to_owned(),
+                reason: format!(
+                    "action `{}` requires explicit `NetworkConnect` (TCP) grant for `{expected_origin}`",
+                    action.as_str()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate `oms_kernel::admit_capability` for a classified [`DebugAction`] against `layers`.
 ///
 /// Read-only inspection actions (`stack_trace`, `variables`, `evaluate(watch)`, etc.) succeed
@@ -602,6 +634,10 @@ pub fn authorize_debug_action_from_specs(
                 flags.session_read = true;
                 // Allow pure `sessions` / `output` / read-only inspection when FsRead or SessionRead is granted.
                 flags.fs_read = true;
+                has_resource = true;
+            }
+            CapabilitySpec::NetworkConnect { .. } => {
+                flags.network_connect = true;
                 has_resource = true;
             }
             CapabilitySpec::Delegate { .. } => {
