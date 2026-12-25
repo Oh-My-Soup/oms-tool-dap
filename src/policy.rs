@@ -624,9 +624,7 @@ pub fn authorize_debug_action_from_specs(
                 ) {
                     flags.process_spawn = true;
                     has_program_handle = true;
-                    if *allow_network {
-                        flags.network_connect = true;
-                    }
+                    flags.network_connect |= *allow_network;
                     has_resource = true;
                 }
             }
