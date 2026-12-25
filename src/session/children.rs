@@ -14,7 +14,13 @@ use std::{
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use super::{ManagedDapSession, SessionRegistryState};
+use super::{
+    ManagedDapSession, SessionRegistryState,
+    breakpoints::{
+        serialize_data_breakpoints, serialize_function_breakpoints,
+        serialize_instruction_breakpoints,
+    },
+};
 use crate::{
     client::{ChildConnectEndpoint, DapClient, ReverseRequestFuture, StartDebuggingHandler},
     error::DapError,
@@ -369,7 +375,7 @@ impl SessionRegistryState {
     ///
     /// Acquires `root.tree_breakpoint_change` so initial replay and subsequent peer propagations
     /// are strictly serialized without races or deadlocks.
-    async fn apply_root_breakpoints_to_child(
+    pub(super) async fn apply_root_breakpoints_to_child(
         &self,
         root: &ManagedDapSession,
         child: &ManagedDapSession,
@@ -416,23 +422,10 @@ impl SessionRegistryState {
             let fn_bps: Vec<DapFunctionBreakpointRecord> =
                 root.function_breakpoints.lock().await.clone();
             if !fn_bps.is_empty() {
-                let wire: Vec<Value> = fn_bps
-                    .iter()
-                    .map(|entry| {
-                        json!({
-                            "name": entry.name,
-                            "condition": entry.condition,
-                            "hitCondition": entry.hit_condition,
-                        })
-                    })
-                    .collect();
+                let args = serialize_function_breakpoints(&fn_bps);
                 if let Ok(body) = child
                     .client
-                    .send_request(
-                        "setFunctionBreakpoints",
-                        Some(json!({ "breakpoints": wire })),
-                        None,
-                    )
+                    .send_request("setFunctionBreakpoints", Some(args), None)
                     .await
                 {
                     *child.function_breakpoints.lock().await =
@@ -445,24 +438,10 @@ impl SessionRegistryState {
             let ibps: Vec<DapInstructionBreakpointRecord> =
                 root.instruction_breakpoints.lock().await.clone();
             if !ibps.is_empty() {
-                let wire: Vec<Value> = ibps
-                    .iter()
-                    .map(|entry| {
-                        json!({
-                            "instructionReference": entry.instruction_reference,
-                            "offset": entry.offset,
-                            "condition": entry.condition,
-                            "hitCondition": entry.hit_condition,
-                        })
-                    })
-                    .collect();
+                let args = serialize_instruction_breakpoints(&ibps);
                 if let Ok(body) = child
                     .client
-                    .send_request(
-                        "setInstructionBreakpoints",
-                        Some(json!({ "breakpoints": wire })),
-                        None,
-                    )
+                    .send_request("setInstructionBreakpoints", Some(args), None)
                     .await
                 {
                     *child.instruction_breakpoints.lock().await =
@@ -474,24 +453,10 @@ impl SessionRegistryState {
         if caps.supports_data_breakpoints {
             let dbps: Vec<DapDataBreakpointRecord> = root.data_breakpoints.lock().await.clone();
             if !dbps.is_empty() {
-                let wire: Vec<Value> = dbps
-                    .iter()
-                    .map(|entry| {
-                        json!({
-                            "dataId": entry.data_id,
-                            "accessType": entry.access_type,
-                            "condition": entry.condition,
-                            "hitCondition": entry.hit_condition,
-                        })
-                    })
-                    .collect();
+                let args = serialize_data_breakpoints(&dbps);
                 if let Ok(body) = child
                     .client
-                    .send_request(
-                        "setDataBreakpoints",
-                        Some(json!({ "breakpoints": wire })),
-                        None,
-                    )
+                    .send_request("setDataBreakpoints", Some(args), None)
                     .await
                 {
                     *child.data_breakpoints.lock().await = map_data_bp_records(dbps, &body);

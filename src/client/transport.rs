@@ -4,23 +4,21 @@
 #[cfg(unix)]
 use std::{
     collections::hash_map::RandomState,
-    fs::{DirBuilder, File, Permissions},
+    fs::{DirBuilder, File, Metadata, Permissions},
     hash::{BuildHasher, Hasher},
-    io::{ErrorKind, Read},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    io::Read,
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
 use std::{
+    io::ErrorKind,
+    net::{SocketAddr, TcpListener},
     path::Path,
     time::{Duration, Instant},
 };
 
-#[cfg(unix)]
-use oms_confinement::ConfinementPolicy;
-#[cfg(unix)]
-use oms_platform_fs_safe::normalize_without_parent;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::{
@@ -45,8 +43,8 @@ const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const TCP_BANNER_GRACE: Duration = Duration::from_millis(250);
 
 /// Brief reap poll window after stdout EOF so an exiting child's exit status is captured cleanly.
-const EXIT_REAP_POLL_ATTEMPTS: usize = 10;
-const EXIT_REAP_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const EXIT_REAP_POLL_ATTEMPTS: usize = 40;
+const EXIT_REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Sliding window cap while scanning adapter stdout for a TCP listening port banner.
 const MAX_STDOUT_BANNER_BYTES: usize = 4096;
@@ -152,8 +150,29 @@ pub fn validate_dap_tcp_target(
     }
 }
 
+/// Fail closed before spawning if an explicitly requested local TCP port is already held by an
+/// unrelated listener, preventing a connect race if a slow-starting adapter exits with
+/// `EADDRINUSE` after the banner grace window.
+pub(super) fn ensure_tcp_port_available(target: &str) -> Result<(), DapError> {
+    let Ok(addr) = target.parse::<SocketAddr>() else {
+        return Ok(());
+    };
+    match TcpListener::bind(addr) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::AddrInUse => {
+            Err(DapError::TransportClosed(format!(
+                "TCP port `{target}` is already in use by another listener; refusing to spawn adapter"
+            )))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
 /// Substitute `${port}` and `${socket}` placeholders in adapter CLI arguments.
-pub(crate) fn substitute_transport_args(
+pub(super) fn substitute_transport_args(
     args: &[String],
     port: Option<u16>,
     socket_path: Option<&Path>,
@@ -180,7 +199,7 @@ pub(crate) fn substitute_transport_args(
     clippy::cast_possible_truncation,
     reason = "connect timeouts are far below u64::MAX milliseconds; only reported in error text"
 )]
-pub(crate) async fn connect_tcp_stream(
+pub(super) async fn connect_tcp_stream(
     host: &str,
     port: u16,
     allow_non_loopback: bool,
@@ -394,7 +413,6 @@ async fn drain_tcp_stdout_for_port<R>(
     R: AsyncRead + Unpin,
 {
     let mut port_tx = Some(port_tx);
-    let expected_text = expected_port.map(|port| port.to_string());
     let mut window = String::new();
     let mut chunk = [0u8; 1024];
 
@@ -403,10 +421,9 @@ async fn drain_tcp_stdout_for_port<R>(
             Ok(0) | Err(_) => {
                 // On EOF, inspect any remaining non-newline-terminated banner text once.
                 if port_tx.is_some() && !window.is_empty() {
-                    let matched = match (expected_port, expected_text.as_deref()) {
-                        (Some(port), Some(needle)) if window.contains(needle) => Some(port),
-                        (None, _) => parse_announced_port(&window),
-                        _ => None,
+                    let matched = match expected_port {
+                        Some(port) => parse_announced_port(&window).filter(|&found| found == port),
+                        None => parse_announced_port(&window),
                     };
                     if let Some(found_port) = matched {
                         if let Some(sender) = port_tx.take() {
@@ -441,11 +458,11 @@ async fn drain_tcp_stdout_for_port<R>(
                     // read inside port digits (e.g. `127.0.0.1:42` + `585\n`) never truncates
                     // the announced port number.
                     let complete_lines = window.rsplit_once('\n').map(|(prefix, _)| prefix);
-                    let matched = match (expected_port, expected_text.as_deref(), complete_lines) {
-                        (Some(port), Some(needle), Some(lines)) if lines.contains(needle) => {
-                            Some(port)
+                    let matched = match (expected_port, complete_lines) {
+                        (Some(port), Some(lines)) => {
+                            parse_announced_port(lines).filter(|&found| found == port)
                         }
-                        (None, _, Some(lines)) => parse_announced_port(lines),
+                        (None, Some(lines)) => parse_announced_port(lines),
                         _ => None,
                     };
                     if let Some(found_port) = matched {
@@ -466,9 +483,12 @@ async fn drain_tcp_stdout_for_port<R>(
 /// Extract a TCP listening port announced by common DAP servers such as `codelldb`
 /// (`Listening on port 12345`), `js-debug-adapter` (`Debug server listening at 127.0.0.1:12345`),
 /// or `dlv dap` (`DAP server listening at: 127.0.0.1:12345`).
-pub(crate) fn parse_announced_port(banner: &str) -> Option<u16> {
+pub(super) fn parse_announced_port(banner: &str) -> Option<u16> {
     for line in banner.lines() {
         let lower = line.to_ascii_lowercase();
+        if lower.contains("error") || lower.contains("failed") || lower.contains("already in use") {
+            continue;
+        }
         if let Some((_, after_colon)) = line.rsplit_once(':') {
             if let Some(port) = leading_u16(after_colon.trim()) {
                 if lower.contains("listen")
@@ -526,22 +546,23 @@ pub fn validate_unix_socket_path(path: &Path) -> Result<(), DapError> {
 /// Owned private `0700` temporary directory holding a single Unix domain socket created for a
 /// spawned adapter, removed together with its socket on disconnect or [`Drop`].
 #[cfg(unix)]
-pub(crate) struct OwnedUnixSocket {
+pub(super) struct OwnedUnixSocket {
     dir: PathBuf,
     socket_path: PathBuf,
 }
 
 #[cfg(unix)]
 impl OwnedUnixSocket {
-    pub(crate) fn dir(&self) -> &Path {
+    #[cfg(test)]
+    pub(super) fn dir(&self) -> &Path {
         &self.dir
     }
 
-    pub(crate) fn socket_path(&self) -> &Path {
+    pub(super) fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 
-    pub(crate) fn cleanup(&self) {
+    pub(super) fn cleanup(&self) {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "best-effort cleanup of a temporary socket file that may already be removed"
@@ -558,7 +579,7 @@ impl OwnedUnixSocket {
 /// Allocate an unpredictable `0700` private temporary directory and socket path inside it (never
 /// placing sockets directly in world-writable `/tmp`).
 #[cfg(unix)]
-pub(crate) fn allocate_private_socket_dir() -> Result<OwnedUnixSocket, DapError> {
+pub(super) fn allocate_private_socket_dir() -> Result<OwnedUnixSocket, DapError> {
     let sample_suffix = Path::new("odap-0123456789ab").join("s.sock");
     let temp_base = std::env::temp_dir();
     let base_dir = if temp_base.join(&sample_suffix).as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES
@@ -641,149 +662,90 @@ fn random_socket_dir_token() -> u64 {
     hasher.finish()
 }
 
-/// Verify that `dir` is an existing, non-symlink, owner-private (`0700`, zero group/other bits)
-/// directory and is NOT a shared temp/root directory (`/`, `/tmp`, `/var/tmp`, `temp_dir()`).
+/// Reject a pre-existing symlink at `path` before spawning a Unix-socket DAP adapter.
 #[cfg(unix)]
-pub(crate) fn verify_private_socket_parent_dir(
-    adapter_name: &str,
-    dir: &Path,
-) -> Result<PathBuf, DapError> {
-    let meta = std::fs::symlink_metadata(dir).map_err(|error| DapError::InvalidPolicy {
-        adapter_id: adapter_name.to_owned(),
-        reason: format!(
-            "confined Unix socket parent directory `{}` is not accessible: {error}",
-            dir.display()
-        ),
+pub(super) fn reject_existing_unix_socket_symlink(path: &Path) -> Result<(), DapError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(DapError::CapabilityDenied {
+                action: "spawn_dap_unix_socket".to_owned(),
+                reason: format!(
+                    "refusing to use symlink at DAP Unix socket path `{}`",
+                    path.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Verify via `lstat` (`symlink_metadata`) that `path` is a real Unix domain socket (never a
+/// symlink or non-socket file) so the host never follows an adapter-controlled symlink to an
+/// arbitrary host Unix service.
+#[cfg(unix)]
+fn verify_real_unix_socket(path: &Path) -> Result<Metadata, DapError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|error| {
+        DapError::Io(format!(
+            "failed inspecting DAP Unix socket `{}`: {error}",
+            path.display()
+        ))
     })?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(DapError::InvalidPolicy {
-            adapter_id: adapter_name.to_owned(),
-            reason: format!(
-                "confined Unix socket parent `{}` must be a real directory (not a symlink)",
-                dir.display()
-            ),
-        });
-    }
-    if (meta.permissions().mode() & 0o077) != 0 {
-        return Err(DapError::InvalidPolicy {
-            adapter_id: adapter_name.to_owned(),
-            reason: format!(
-                "confined Unix socket parent `{}` must be private (mode 0700, no group/other access)",
-                dir.display()
-            ),
-        });
-    }
-    let canonical = std::fs::canonicalize(dir).map_err(|error| DapError::InvalidPolicy {
-        adapter_id: adapter_name.to_owned(),
-        reason: format!(
-            "failed canonicalizing confined Unix socket parent `{}`: {error}",
-            dir.display()
-        ),
-    })?;
-    if is_shared_system_dir(&canonical) {
-        return Err(DapError::InvalidPolicy {
-            adapter_id: adapter_name.to_owned(),
-            reason: format!(
-                "confined Unix socket parent `{}` must not be a shared temp or root directory",
-                canonical.display()
-            ),
-        });
-    }
-    Ok(canonical)
+    verify_unix_socket_metadata(path, &meta)?;
+    Ok(meta)
 }
 
 #[cfg(unix)]
-fn is_shared_system_dir(canonical: &Path) -> bool {
-    if canonical == Path::new("/")
-        || canonical == Path::new("/tmp")
-        || canonical == Path::new("/var/tmp")
-        || canonical == Path::new("/private/tmp")
-        || canonical == Path::new("/private/var/tmp")
-    {
-        return true;
-    }
-    for shared in [Path::new("/tmp"), Path::new("/var/tmp")] {
-        if let Ok(canon_shared) = std::fs::canonicalize(shared) {
-            if canonical == canon_shared {
-                return true;
-            }
-        }
-    }
-    if let Ok(canon_temp) = std::fs::canonicalize(std::env::temp_dir()) {
-        if canonical == canon_temp {
-            return true;
-        }
-    }
-    false
-}
-
-/// Validate a caller-supplied Unix socket path for `spawn_unix_socket_confined`:
-/// - Path passes `validate_unix_socket_path`, is absolute, and contains no `..`.
-/// - Its parent directory is an existing, non-symlink, owner-private (`0700`) directory, never
-///   `/tmp` or a shared temp/root directory.
-/// - Its parent directory is ALREADY authorized by an explicit private `read_write_path` in
-///   `policy` (never silently widening `policy.read_write_paths` to arbitrary directories).
-#[cfg(unix)]
-pub(super) fn validate_confined_explicit_socket_path(
-    adapter_name: &str,
-    socket_path: &Path,
-    policy: &ConfinementPolicy,
-) -> Result<(), DapError> {
-    validate_unix_socket_path(socket_path)?;
-    if !socket_path.is_absolute() {
-        return Err(DapError::InvalidPolicy {
-            adapter_id: adapter_name.to_owned(),
+fn verify_unix_socket_metadata(path: &Path, meta: &Metadata) -> Result<(), DapError> {
+    if meta.file_type().is_symlink() {
+        return Err(DapError::CapabilityDenied {
+            action: "connect_dap_unix_socket".to_owned(),
             reason: format!(
-                "confined Unix socket path `{}` must be absolute",
-                socket_path.display()
+                "refusing to follow symlink at DAP Unix socket path `{}`",
+                path.display()
             ),
         });
     }
-    normalize_without_parent(socket_path).map_err(|error| DapError::InvalidPolicy {
-        adapter_id: adapter_name.to_owned(),
-        reason: format!(
-            "confined Unix socket path `{}` rejected: {error}",
-            socket_path.display()
-        ),
-    })?;
-    let Some(parent) = socket_path.parent() else {
-        return Err(DapError::InvalidPolicy {
-            adapter_id: adapter_name.to_owned(),
+    if !meta.file_type().is_socket() {
+        return Err(DapError::CapabilityDenied {
+            action: "connect_dap_unix_socket".to_owned(),
             reason: format!(
-                "confined Unix socket path `{}` has no parent directory",
-                socket_path.display()
-            ),
-        });
-    };
-    let canon_parent = verify_private_socket_parent_dir(adapter_name, parent)?;
-    let authorized = policy.read_write_paths.iter().any(|allowed| {
-        verify_private_socket_parent_dir(adapter_name, allowed)
-            .is_ok_and(|canon_allowed| canon_parent.starts_with(&canon_allowed))
-    });
-    if !authorized {
-        return Err(DapError::InvalidPolicy {
-            adapter_id: adapter_name.to_owned(),
-            reason: format!(
-                "confined Unix socket parent `{}` is not explicitly authorized in policy.read_write_paths",
-                canon_parent.display()
+                "DAP Unix socket path `{}` is not a Unix domain socket",
+                path.display()
             ),
         });
     }
     Ok(())
 }
 
-/// Connect directly to an existing Unix domain socket DAP server.
+#[cfg(unix)]
+fn verify_same_unix_socket(path: &Path, before: &Metadata) -> Result<(), DapError> {
+    let after = verify_real_unix_socket(path)?;
+    if before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err(DapError::CapabilityDenied {
+            action: "connect_dap_unix_socket".to_owned(),
+            reason: format!(
+                "DAP Unix socket `{}` changed identity during connect; refusing connection",
+                path.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Connect directly to an existing Unix domain socket DAP server, refusing symlinks and
+/// non-socket files fail-closed.
 #[cfg(unix)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "connect timeouts are far below u64::MAX milliseconds"
 )]
-pub(crate) async fn connect_unix_stream(
+pub(super) async fn connect_unix_stream(
     path: &Path,
     timeout: Duration,
 ) -> Result<UnixStream, DapError> {
     validate_unix_socket_path(path)?;
-    tokio::time::timeout(timeout, UnixStream::connect(path))
+    let before = verify_real_unix_socket(path)?;
+    let stream = tokio::time::timeout(timeout, UnixStream::connect(path))
         .await
         .map_err(|_elapsed| DapError::Timeout {
             command: format!("unix:connect({})", path.display()),
@@ -794,11 +756,16 @@ pub(crate) async fn connect_unix_stream(
                 "failed connecting DAP Unix socket `{}`: {error}",
                 path.display()
             ))
-        })
+        })?;
+    if let Err(error) = verify_same_unix_socket(path, &before) {
+        drop(stream);
+        return Err(error);
+    }
+    Ok(stream)
 }
 
-/// Wait for a spawned Unix-socket DAP adapter to bind `path` and establish a connection, failing
-/// fast if the child exits before accepting connections.
+/// Wait for a spawned Unix-socket DAP adapter to bind a real socket at `path` (refusing symlinks
+/// and non-socket files) and establish a connection, failing fast if the child exits first.
 #[cfg(unix)]
 #[expect(
     clippy::cast_possible_truncation,
@@ -825,15 +792,40 @@ pub(super) async fn wait_for_unix_adapter_and_connect(
                 timeout_ms: timeout.as_millis() as u64,
             });
         }
-        if let Ok(stream) = UnixStream::connect(path).await {
-            if let Some(exit_desc) = process.try_wait_exited().await {
-                drop(stream);
-                return Err(DapError::TransportClosed(format!(
-                    "Unix-socket DAP adapter {exit_desc}; refusing connection to `{}`",
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                verify_unix_socket_metadata(path, &meta)?;
+                let attempt_timeout = remaining.min(Duration::from_secs(2));
+                if let Ok(Ok(stream)) =
+                    tokio::time::timeout(attempt_timeout, UnixStream::connect(path)).await
+                {
+                    if let Err(error) = verify_same_unix_socket(path, &meta) {
+                        drop(stream);
+                        return Err(error);
+                    }
+                    if let Some(exit_desc) = process.try_wait_exited().await {
+                        drop(stream);
+                        return Err(DapError::TransportClosed(format!(
+                            "Unix-socket DAP adapter {exit_desc}; refusing connection to `{}`",
+                            path.display()
+                        )));
+                    }
+                    return Ok(stream);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                if let Some(exit_desc) = wait_briefly_for_exit(process).await {
+                    return Err(DapError::TransportClosed(format!(
+                        "Unix-socket DAP adapter {exit_desc} before accepting connections on `{}`",
+                        path.display()
+                    )));
+                }
+                return Err(DapError::Io(format!(
+                    "failed inspecting DAP Unix socket `{}`: {error}",
                     path.display()
                 )));
             }
-            return Ok(stream);
         }
         let sleep_for =
             SOCKET_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));

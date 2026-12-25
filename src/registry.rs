@@ -6,7 +6,7 @@
 //! `rdbg`, plus upstream aliases (`dlv`, `js-debug-adapter`, `php-debug-adapter`,
 //! `bash-debug-adapter`).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -173,6 +173,13 @@ impl DapAdapterRegistry {
             return Err(DapError::InvalidArgument(format!(
                 "adapter `{name}` must specify a non-empty command"
             )));
+        }
+        for marker in &adapter.root_markers {
+            if !is_valid_root_marker(marker) {
+                return Err(DapError::InvalidArgument(format!(
+                    "adapter `{name}` contains invalid root marker `{marker}` (must be a single filename component or `*.ext` glob)"
+                )));
+            }
         }
         if let Some(existing) = self
             .adapters
@@ -538,7 +545,42 @@ pub fn builtin_dap_adapters() -> Vec<BuiltinDapAdapter> {
         },
     ];
     debug_assert_eq!(entries.len(), BUILTIN_DAP_ADAPTER_COUNT);
+    debug_assert!(entries.iter().all(|entry| {
+        entry
+            .root_markers
+            .iter()
+            .all(|marker| is_valid_root_marker(marker))
+    }));
     entries
+}
+
+/// Validate that a root marker is either a single plain filename component (no path separators,
+/// traversal, drive prefixes, wildcards, or control characters) or a single `*.ext` suffix glob.
+fn is_valid_root_marker(marker: &str) -> bool {
+    if marker.is_empty() || marker.len() > 255 {
+        return false;
+    }
+    if marker
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':'))
+    {
+        return false;
+    }
+    if let Some(ext) = marker.strip_prefix("*.") {
+        return !ext.is_empty()
+            && !ext.starts_with('.')
+            && !ext.ends_with('.')
+            && !ext.contains('*')
+            && !ext.contains("..");
+    }
+    if marker.contains('*') || marker == "." || marker == ".." {
+        return false;
+    }
+    let mut components = Path::new(marker).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -585,7 +627,9 @@ fn find_root_markers_bounded(
         } else {
             root.join(rel_dir)
         };
-        if !current.is_dir() {
+        let is_real_dir = std::fs::symlink_metadata(&current)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+        if !is_real_dir {
             continue;
         }
         let matched = matched_markers_in_dir(&current, markers);
@@ -601,11 +645,14 @@ fn matched_markers_in_dir(dir: &Path, markers: &[String]) -> Vec<String> {
     let mut glob_suffixes: Vec<(&str, &str)> = Vec::new();
 
     for marker in markers {
+        if !is_valid_root_marker(marker) {
+            continue;
+        }
         if let Some(suffix) = marker.strip_prefix('*') {
-            if !suffix.is_empty() && !suffix.contains('*') {
-                glob_suffixes.push((marker.as_str(), suffix));
-            }
-        } else if dir.join(marker).exists() {
+            glob_suffixes.push((marker.as_str(), suffix));
+        } else if std::fs::symlink_metadata(dir.join(marker))
+            .is_ok_and(|meta| !meta.file_type().is_symlink())
+        {
             matched.push(marker.clone());
         }
     }
@@ -613,10 +660,14 @@ fn matched_markers_in_dir(dir: &Path, markers: &[String]) -> Vec<String> {
     if !glob_suffixes.is_empty() {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.take(MAX_DIR_ENTRIES_PER_MARKER_SCAN).flatten() {
+                if !entry.file_type().is_ok_and(|ft| !ft.is_symlink()) {
+                    continue;
+                }
                 let file_name = entry.file_name();
                 let name_text = file_name.to_string_lossy();
                 for &(marker_pattern, suffix) in &glob_suffixes {
-                    if name_text.ends_with(suffix)
+                    if name_text.len() > suffix.len()
+                        && name_text.ends_with(suffix)
                         && !matched.iter().any(|existing| existing == marker_pattern)
                     {
                         matched.push(marker_pattern.to_owned());

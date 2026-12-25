@@ -1,4 +1,4 @@
-//! Behavior-named integration tests for Wave 2A DAP parity features:
+//! Behavior-named integration tests for DAP features:
 //! `write_memory`, `custom_request`, function/data/instruction breakpoints, IP-fallback
 //! disassembly, hex+ASCII memory formatting, localhost TCP and Unix domain socket transports,
 //! `startDebugging` child-session trees, and the 14-adapter default registry.
@@ -1846,52 +1846,128 @@ async fn tcp_and_unix_socket_spawns_fail_fast_when_adapter_exits_before_listenin
     )
     .expect("manager");
 
-    // 1. Occupy a loopback TCP port so the spawned adapter exits immediately with EADDRINUSE.
-    //    `wait_for_tcp_adapter_and_connect` must fail fast (far below the 10s timeout) and never
-    //    connect to the unrelated listener.
+    // 1. Occupy a loopback TCP port so spawning on that pinned port must fail closed immediately
+    //    (even for a slow-exiting adapter taking > 250ms) and never connect to the unrelated
+    //    listener.
     let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind occupied listener");
     let busy_port = occupied.local_addr().expect("busy local addr").port();
 
-    let started = std::time::Instant::now();
-    let err = mgr
-        .launch_with_transport(
-            caller,
-            DapLaunchRequest {
-                dap_session_id: Some("busy-port".to_owned()),
-                adapter_name: "js-debug".to_owned(),
-                adapter_program: mock_dap_adapter_bin(),
-                adapter_args: vec!["--tcp-port".to_owned(), "${port}".to_owned()],
-                program: "app".to_owned(),
-                program_args: Vec::new(),
-                cwd: None,
-                stop_on_entry: true,
-                accepts_directory_program: false,
-                principal: None,
-                runtime: None,
-            },
-            DapTransport::Tcp {
-                host: "127.0.0.1".to_owned(),
-                port: Some(busy_port),
-                connect_only: false,
-                allow_non_loopback: false,
-            },
-        )
-        .await
-        .expect_err("pinned busy TCP port must fail closed");
-    let elapsed = started.elapsed();
+    for (sid, extra_args) in [
+        (
+            "busy-port",
+            vec!["--tcp-port".to_owned(), "${port}".to_owned()],
+        ),
+        (
+            "busy-port-slow-child",
+            vec![
+                "--exit-after-ms".to_owned(),
+                "400".to_owned(),
+                "--tcp-port".to_owned(),
+                "${port}".to_owned(),
+            ],
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let err = mgr
+            .launch_with_transport(
+                caller,
+                DapLaunchRequest {
+                    dap_session_id: Some(sid.to_owned()),
+                    adapter_name: "js-debug".to_owned(),
+                    adapter_program: mock_dap_adapter_bin(),
+                    adapter_args: extra_args,
+                    program: "app".to_owned(),
+                    program_args: Vec::new(),
+                    cwd: None,
+                    stop_on_entry: true,
+                    accepts_directory_program: false,
+                    principal: None,
+                    runtime: None,
+                },
+                DapTransport::Tcp {
+                    host: "127.0.0.1".to_owned(),
+                    port: Some(busy_port),
+                    connect_only: false,
+                    allow_non_loopback: false,
+                },
+            )
+            .await
+            .expect_err("pinned busy TCP port must fail closed");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, DapError::TransportClosed(_)),
+            "expected fast TransportClosed on occupied port ({sid}), got {err:?} after {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "TCP spawn should fail fast on busy port ({sid}) rather than hanging (took {elapsed:?})"
+        );
+    }
     assert!(
-        matches!(err, DapError::TransportClosed(_)),
-        "expected fast TransportClosed on child exit, got {err:?} after {elapsed:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(4),
-        "TCP spawn should fail fast on child exit rather than polling 10s (took {elapsed:?})"
+        tokio::time::timeout(Duration::from_millis(50), occupied.accept())
+            .await
+            .is_err(),
+        "unrelated TCP listener on busy port must never receive a connection"
     );
     drop(occupied);
 
-    // 2. Unix socket spawn pointing into a nonexistent parent directory exits immediately;
+    // 2. Spawned TCP adapter that exits slowly (> 250ms banner grace) before binding a free port
+    //    must still fail fast on child exit rather than waiting for the 10s socket timeout.
+    let free_probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe free port");
+    let free_port = free_probe.local_addr().expect("free addr").port();
+    drop(free_probe);
+    for (sid, transport) in [
+        ("slow-exit-ephemeral", DapTransport::tcp_spawn_loopback()),
+        (
+            "slow-exit-fixed",
+            DapTransport::Tcp {
+                host: "127.0.0.1".to_owned(),
+                port: Some(free_port),
+                connect_only: false,
+                allow_non_loopback: false,
+            },
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let err = mgr
+            .launch_with_transport(
+                caller,
+                DapLaunchRequest {
+                    dap_session_id: Some(sid.to_owned()),
+                    adapter_name: "js-debug".to_owned(),
+                    adapter_program: mock_dap_adapter_bin(),
+                    adapter_args: vec![
+                        "--exit-after-ms".to_owned(),
+                        "350".to_owned(),
+                        "--tcp-port".to_owned(),
+                        "${port}".to_owned(),
+                    ],
+                    program: "app".to_owned(),
+                    program_args: Vec::new(),
+                    cwd: None,
+                    stop_on_entry: true,
+                    accepts_directory_program: false,
+                    principal: None,
+                    runtime: None,
+                },
+                transport,
+            )
+            .await
+            .expect_err("slow-exiting TCP adapter must fail closed");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, DapError::TransportClosed(_)),
+            "expected TransportClosed on child exit ({sid}), got {err:?} after {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "slow-exiting TCP adapter ({sid}) should fail fast on exit (took {elapsed:?})"
+        );
+    }
+
+    // 3. Unix socket spawn pointing into a nonexistent parent directory exits immediately;
     //    must fail fast with TransportClosed instead of polling for 10s.
     #[cfg(unix)]
     {
@@ -2148,8 +2224,33 @@ async fn connect_only_transports_enforce_execution_mode_principal_network_and_co
     .err()
     .expect("connect_tcp without network_connect on principal must fail closed");
     assert!(
-        matches!(connect_tcp_err, DapError::CapabilityDenied { .. }),
+        matches!(
+            &connect_tcp_err,
+            DapError::CapabilityDenied { reason, .. } if reason.contains("network_connect")
+        ),
         "{connect_tcp_err:?}"
+    );
+
+    let spawn_tcp_err = DapClient::spawn_tcp_clean_env(
+        "js-debug",
+        tmp.path(),
+        mock_dap_adapter_bin(),
+        &["--tcp-port".to_owned(), "${port}".to_owned()],
+        "127.0.0.1",
+        None,
+        false,
+        Some(Arc::clone(&no_net_principal)),
+        DapClientConfig::for_workspace(tmp.path()),
+    )
+    .await
+    .err()
+    .expect("spawn_tcp_clean_env without network_connect on principal must fail closed");
+    assert!(
+        matches!(
+            &spawn_tcp_err,
+            DapError::CapabilityDenied { reason, .. } if reason.contains("network_connect")
+        ),
+        "{spawn_tcp_err:?}"
     );
 
     #[cfg(unix)]
@@ -2177,7 +2278,10 @@ async fn connect_only_transports_enforce_execution_mode_principal_network_and_co
             .await
             .expect_err("OsConfined must reject connect_only UDS");
         assert!(
-            matches!(uds_err, DapError::CapabilityDenied { .. }),
+            matches!(
+                &uds_err,
+                DapError::CapabilityDenied { reason, .. } if reason.contains("connect_only")
+            ),
             "{uds_err:?}"
         );
 
@@ -2191,12 +2295,38 @@ async fn connect_only_transports_enforce_execution_mode_principal_network_and_co
         .err()
         .expect("connect_unix_socket without network_connect on principal must fail closed");
         assert!(
-            matches!(connect_uds_err, DapError::CapabilityDenied { .. }),
+            matches!(
+                &connect_uds_err,
+                DapError::CapabilityDenied { reason, .. } if reason.contains("network_connect")
+            ),
             "{connect_uds_err:?}"
         );
 
-        // 3. `spawn_unix_socket_confined` refuses `/tmp/*.sock` and arbitrary unvalidated parents
-        //    rather than widening `policy.read_write_paths` to `/tmp`.
+        let spawn_uds_err = DapClient::spawn_unix_socket_clean_env(
+            "delve",
+            tmp.path(),
+            mock_dap_adapter_bin(),
+            &[],
+            None,
+            Some(Arc::clone(&no_net_principal)),
+            DapClientConfig::for_workspace(tmp.path()),
+        )
+        .await
+        .err()
+        .expect(
+            "spawn_unix_socket_clean_env without network_connect on principal must fail closed",
+        );
+        assert!(
+            matches!(
+                &spawn_uds_err,
+                DapError::CapabilityDenied { reason, .. } if reason.contains("network_connect")
+            ),
+            "{spawn_uds_err:?}"
+        );
+
+        // 3. `OsConfined` Unix-socket spawning fails closed at both `DapSessionManager` and
+        //    `DapClient::spawn_unix_socket_confined` because `oms-confinement` disallows creating
+        //    Unix socket files.
         let mut rw_net_flags = no_net_flags;
         rw_net_flags.network_connect = true;
         rw_net_flags.fs_write = true;
@@ -2216,45 +2346,56 @@ async fn connect_only_transports_enforce_execution_mode_principal_network_and_co
             .expect("rw principal"),
         );
 
-        let tmp_sock_policy =
-            ConfinementPolicy::new(mock_dap_adapter_bin(), "dap-confined-uds-check")
-                .with_read_write_path("/tmp");
-        let shared_tmp_err = DapClient::spawn_unix_socket_confined(
-            "confined-uds-check",
-            Arc::clone(&rw_principal),
-            tmp_sock_policy,
-            &[],
-            Some(PathBuf::from("/tmp/forbidden-confined.sock")),
-            DapClientConfig::for_workspace(tmp.path()),
-        )
-        .await
-        .err()
-        .expect("spawn_unix_socket_confined must refuse /tmp sockets");
+        let mgr_uds_err = confined_mgr
+            .launch_with_transport(
+                session,
+                DapLaunchRequest {
+                    dap_session_id: Some("confined-spawn-uds".to_owned()),
+                    adapter_name: "delve".to_owned(),
+                    adapter_program: mock_dap_adapter_bin(),
+                    adapter_args: Vec::new(),
+                    program: "app".to_owned(),
+                    program_args: Vec::new(),
+                    cwd: None,
+                    stop_on_entry: true,
+                    accepts_directory_program: false,
+                    principal: Some(Arc::clone(&rw_principal)),
+                    runtime: None,
+                },
+                DapTransport::unix_socket_spawn(None),
+            )
+            .await
+            .expect_err("OsConfined DapSessionManager must fail closed on UDS spawn");
         assert!(
-            matches!(shared_tmp_err, DapError::InvalidPolicy { .. }),
-            "expected InvalidPolicy for /tmp socket, got {shared_tmp_err:?}"
+            matches!(
+                &mgr_uds_err,
+                DapError::CapabilityDenied { reason, .. }
+                    if reason.contains("Unix domain socket DAP transport cannot run under OsConfined mode")
+            ),
+            "{mgr_uds_err:?}"
         );
 
-        let private_dir = tempfile::Builder::new()
-            .prefix("odap-unauth-")
-            .tempdir()
-            .expect("private dir");
-        let unauth_policy =
-            ConfinementPolicy::new(mock_dap_adapter_bin(), "dap-confined-uds-check");
-        let unauth_err = DapClient::spawn_unix_socket_confined(
+        let policy = ConfinementPolicy::new(mock_dap_adapter_bin(), "dap-confined-uds-check")
+            .with_allow_network(true)
+            .with_allow_unix_sockets(false);
+        let client_uds_err = DapClient::spawn_unix_socket_confined(
             "confined-uds-check",
             rw_principal,
-            unauth_policy,
+            policy,
             &[],
-            Some(private_dir.path().join("s.sock")),
+            None,
             DapClientConfig::for_workspace(tmp.path()),
         )
         .await
         .err()
-        .expect("spawn_unix_socket_confined must refuse parent not in policy.read_write_paths");
+        .expect("spawn_unix_socket_confined must fail closed");
         assert!(
-            matches!(unauth_err, DapError::InvalidPolicy { .. }),
-            "expected InvalidPolicy for unauthorized parent, got {unauth_err:?}"
+            matches!(
+                &client_uds_err,
+                DapError::CapabilityDenied { reason, .. }
+                    if reason.contains("Unix domain socket DAP transport cannot run under OsConfined mode")
+            ),
+            "{client_uds_err:?}"
         );
     }
 }
@@ -2511,4 +2652,559 @@ async fn concurrent_breakpoint_updates_across_parent_and_child_converge_consiste
     }
 
     mgr.shutdown_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_tcp_and_stdio_transports_complete_roundtrip_and_block_host_unix_sockets() {
+    use oms_confinement::ConfinementPolicy;
+    use oms_contracts::AuthorizationDomain;
+    use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
+    use oms_tool_dap::{DapAdapterPrincipal, DapClient};
+    use tokio::net::UnixListener;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+    std::fs::write(tmp.path().join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    // Host Unix domain socket simulating a local host service (e.g. D-Bus / Docker / SSH agent)
+    // that confined TCP adapters MUST NOT be able to reach.
+    let sock_dir = tempfile::Builder::new()
+        .prefix("odap-host-")
+        .tempdir_in("/tmp")
+        .expect("host sock tempdir");
+    let host_sock_path = sock_dir.path().join("host-service.sock");
+    let host_listener = UnixListener::bind(&host_sock_path).expect("bind host unix listener");
+
+    let caller = SessionId::new(523);
+    let scope = ResourceScope::Single(91);
+
+    // 1. Live end-to-end `OsConfined` Stdio via `DapSessionManager`.
+    let mut stdio_flags = CapFlags::empty();
+    stdio_flags.fs_read = true;
+    stdio_flags.process_spawn = true;
+    stdio_flags.delegate = true;
+    let stdio_caps = CapabilitySet {
+        flags: stdio_flags,
+        resource_scope: scope,
+        secret_scope: ResourceScope::Empty,
+    };
+    let stdio_principal = Arc::new(
+        DapAdapterPrincipal::attenuate(
+            "confined-stdio",
+            caller,
+            AuthorizationDomain::new("dap-confined-stdio-e2e").unwrap(),
+            stdio_caps,
+            stdio_caps,
+        )
+        .expect("stdio principal"),
+    );
+
+    let mgr = DapSessionManager::new(
+        tmp.path(),
+        DapClientConfig::for_workspace(tmp.path()),
+        DapExecutionMode::OsConfined,
+    )
+    .expect("confined manager");
+
+    mgr.launch_with_transport(
+        caller,
+        DapLaunchRequest {
+            dap_session_id: Some("confined-stdio-e2e".to_owned()),
+            adapter_name: "gdb".to_owned(),
+            adapter_program: mock_dap_adapter_bin(),
+            adapter_args: Vec::new(),
+            program: "app".to_owned(),
+            program_args: Vec::new(),
+            cwd: None,
+            stop_on_entry: true,
+            accepts_directory_program: false,
+            principal: Some(stdio_principal),
+            runtime: None,
+        },
+        DapTransport::Stdio,
+    )
+    .await
+    .expect("launch confined stdio adapter");
+    let (_, stdio_threads) = mgr
+        .threads(caller, Some("confined-stdio-e2e"))
+        .await
+        .expect("threads on confined stdio");
+    assert_eq!(stdio_threads.len(), 2);
+    mgr.disconnect(caller, Some("confined-stdio-e2e"), true)
+        .await
+        .expect("disconnect confined stdio");
+
+    // 2. Live end-to-end `OsConfined` TCP via `DapSessionManager`: verifies DAP commands +
+    //    `startDebugging` child + seccomp/Seatbelt blocks host AF_UNIX access.
+    let mut tcp_flags = stdio_flags;
+    tcp_flags.network_connect = true;
+    let tcp_caps = CapabilitySet {
+        flags: tcp_flags,
+        resource_scope: scope,
+        secret_scope: ResourceScope::Empty,
+    };
+    let tcp_principal = Arc::new(
+        DapAdapterPrincipal::attenuate(
+            "confined-tcp",
+            caller,
+            AuthorizationDomain::new("dap-confined-tcp-e2e").unwrap(),
+            tcp_caps,
+            tcp_caps,
+        )
+        .expect("tcp principal"),
+    );
+
+    mgr.launch_with_transport(
+        caller,
+        DapLaunchRequest {
+            dap_session_id: Some("confined-tcp-e2e".to_owned()),
+            adapter_name: "codelldb".to_owned(),
+            adapter_program: mock_dap_adapter_bin(),
+            adapter_args: vec!["--port".to_owned(), "0".to_owned()],
+            program: "app".to_owned(),
+            program_args: Vec::new(),
+            cwd: None,
+            stop_on_entry: true,
+            accepts_directory_program: false,
+            principal: Some(Arc::clone(&tcp_principal)),
+            runtime: None,
+        },
+        DapTransport::tcp_spawn_loopback(),
+    )
+    .await
+    .expect("launch confined TCP adapter");
+
+    let (_, tcp_threads) = mgr
+        .threads(caller, Some("confined-tcp-e2e"))
+        .await
+        .expect("threads on confined TCP");
+    assert_eq!(tcp_threads.len(), 2);
+
+    // Probe host Unix domain socket from inside the confined TCP adapter: MUST be blocked!
+    let (_, probe) = mgr
+        .custom_request(
+            caller,
+            Some("confined-tcp-e2e"),
+            "probeUnixSocketConnect",
+            Some(json!({ "path": host_sock_path.to_string_lossy() })),
+        )
+        .await
+        .expect("probeUnixSocketConnect custom request");
+    assert_eq!(
+        probe["connected"], false,
+        "confined TCP adapter must not connect to host Unix sockets: {probe:?}"
+    );
+    assert_eq!(
+        probe["errorKind"], "PermissionDenied",
+        "AF_UNIX socket creation/connect must fail with PermissionDenied inside confined TCP: {probe:?}"
+    );
+
+    let (_, child_resp) = mgr
+        .custom_request(
+            caller,
+            Some("confined-tcp-e2e"),
+            "triggerStartDebugging",
+            Some(json!({
+                "request": "attach",
+                "configuration": { "name": "confined-tcp-child" }
+            })),
+        )
+        .await
+        .expect("spawn child on confined TCP");
+    assert_eq!(child_resp["accepted"], true);
+
+    mgr.disconnect(caller, Some("confined-tcp-e2e"), true)
+        .await
+        .expect("disconnect confined TCP");
+
+    // 3. Direct `DapClient::spawn_tcp_confined` with a default `ConfinementPolicy::new(...)`
+    //    (where `allow_unix_sockets` defaults to `true`) must enforce `allow_unix_sockets = false`
+    //    and block host AF_UNIX access while serving TCP DAP requests.
+    let direct_policy = ConfinementPolicy::new(mock_dap_adapter_bin(), "dap-confined-tcp-e2e")
+        .with_read_only_path(tmp.path())
+        .with_working_dir(tmp.path());
+    assert!(
+        direct_policy.allow_unix_sockets,
+        "precondition: ConfinementPolicy::new defaults allow_unix_sockets to true"
+    );
+    let direct_client = DapClient::spawn_tcp_confined(
+        "codelldb",
+        tcp_principal,
+        direct_policy,
+        &["--port".to_owned(), "0".to_owned()],
+        "127.0.0.1",
+        None,
+        false,
+        DapClientConfig::for_workspace(tmp.path()),
+    )
+    .await
+    .expect("direct spawn_tcp_confined must succeed");
+    let direct_probe = direct_client
+        .send_request(
+            "probeUnixSocketConnect",
+            Some(json!({ "path": host_sock_path.to_string_lossy() })),
+            None,
+        )
+        .await
+        .expect("direct probeUnixSocketConnect");
+    assert_eq!(
+        direct_probe["connected"], false,
+        "direct spawn_tcp_confined must block host Unix sockets: {direct_probe:?}"
+    );
+    assert_eq!(
+        direct_probe["errorKind"], "PermissionDenied",
+        "direct spawn_tcp_confined AF_UNIX attempt must fail with PermissionDenied: {direct_probe:?}"
+    );
+    direct_client
+        .disconnect_and_kill(true)
+        .await
+        .expect("disconnect direct confined TCP");
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), host_listener.accept())
+            .await
+            .is_err(),
+        "host Unix service must never receive a connection from confined TCP adapters"
+    );
+    drop(host_listener);
+    drop(sock_dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_connect_spawn_and_child_reconnect_refuse_symlinks_and_non_sockets() {
+    use oms_tool_dap::DapClient;
+    use tokio::net::UnixListener;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app"), b"bin").expect("write app");
+
+    let sock_dir = tempfile::Builder::new()
+        .prefix("odap-sym-")
+        .tempdir_in("/tmp")
+        .expect("short sock tempdir");
+    let decoy_path = sock_dir.path().join("decoy.sock");
+    let decoy_listener = UnixListener::bind(&decoy_path).expect("bind decoy listener");
+
+    // 1. Direct `connect_unix_socket` refuses a symlink pointing to a real listening Unix socket.
+    let link_path = sock_dir.path().join("link.sock");
+    std::os::unix::fs::symlink(&decoy_path, &link_path).expect("create symlink");
+    let link_err = DapClient::connect_unix_socket(
+        "delve",
+        &link_path,
+        None,
+        DapClientConfig::for_workspace(tmp.path()),
+    )
+    .await
+    .err()
+    .expect("connect_unix_socket must refuse symlink");
+    assert!(
+        matches!(
+            &link_err,
+            DapError::CapabilityDenied { reason, .. } if reason.contains("symlink")
+        ),
+        "{link_err:?}"
+    );
+
+    // 2. Direct `connect_unix_socket` refuses a regular file (non-socket).
+    let regular_file = sock_dir.path().join("regular.sock");
+    std::fs::write(&regular_file, b"not a socket").expect("write regular file");
+    let file_err = DapClient::connect_unix_socket(
+        "delve",
+        &regular_file,
+        None,
+        DapClientConfig::for_workspace(tmp.path()),
+    )
+    .await
+    .err()
+    .expect("connect_unix_socket must refuse non-socket file");
+    assert!(
+        matches!(
+            &file_err,
+            DapError::CapabilityDenied { reason, .. } if reason.contains("not a Unix domain socket")
+        ),
+        "{file_err:?}"
+    );
+
+    // 3. `spawn_unix_socket_clean_env` refuses a pre-existing symlink at the explicit socket path.
+    let preexisting_err = DapClient::spawn_unix_socket_clean_env(
+        "delve",
+        tmp.path(),
+        mock_dap_adapter_bin(),
+        &["--unix-socket".to_owned(), "${socket}".to_owned()],
+        Some(link_path.clone()),
+        None,
+        DapClientConfig::for_workspace(tmp.path()),
+    )
+    .await
+    .err()
+    .expect("spawn_unix_socket_clean_env must refuse pre-existing symlink");
+    assert!(
+        matches!(
+            &preexisting_err,
+            DapError::CapabilityDenied { reason, .. } if reason.contains("symlink")
+        ),
+        "{preexisting_err:?}"
+    );
+
+    // 4. Spawned adapter that places a symlink at `socket_path` pointing to an arbitrary host
+    //    Unix socket fails closed in `wait_for_unix_adapter_and_connect` without connecting.
+    let caller = SessionId::new(524);
+    let mgr = DapSessionManager::new(
+        tmp.path(),
+        DapClientConfig::for_workspace(tmp.path()),
+        DapExecutionMode::CleanEnvProcess,
+    )
+    .expect("manager");
+    let adapter_link_sock = sock_dir.path().join("adapter-link.sock");
+    let spawn_symlink_err = mgr
+        .launch_with_transport(
+            caller,
+            DapLaunchRequest {
+                dap_session_id: Some("symlink-adapter".to_owned()),
+                adapter_name: "delve".to_owned(),
+                adapter_program: mock_dap_adapter_bin(),
+                adapter_args: vec![
+                    "--unix-socket".to_owned(),
+                    "${socket}".to_owned(),
+                    "--symlink-unix-socket".to_owned(),
+                    decoy_path.to_string_lossy().into_owned(),
+                ],
+                program: "app".to_owned(),
+                program_args: Vec::new(),
+                cwd: None,
+                stop_on_entry: true,
+                accepts_directory_program: false,
+                principal: None,
+                runtime: None,
+            },
+            DapTransport::unix_socket_spawn(Some(adapter_link_sock)),
+        )
+        .await
+        .expect_err("adapter placing symlink at socket_path must be rejected");
+    assert!(
+        matches!(
+            &spawn_symlink_err,
+            DapError::CapabilityDenied { reason, .. } if reason.contains("symlink")
+        ),
+        "{spawn_symlink_err:?}"
+    );
+
+    // 5. `startDebugging` child reconnect over UDS refuses a symlink swapped in after launch.
+    let swap_sock = sock_dir.path().join("swap.sock");
+    mgr.launch_with_transport(
+        caller,
+        DapLaunchRequest {
+            dap_session_id: Some("uds-swap-root".to_owned()),
+            adapter_name: "delve".to_owned(),
+            adapter_program: mock_dap_adapter_bin(),
+            adapter_args: vec!["--unix-socket".to_owned(), "${socket}".to_owned()],
+            program: "app".to_owned(),
+            program_args: Vec::new(),
+            cwd: None,
+            stop_on_entry: true,
+            accepts_directory_program: false,
+            principal: None,
+            runtime: None,
+        },
+        DapTransport::unix_socket_spawn(Some(swap_sock.clone())),
+    )
+    .await
+    .expect("launch legitimate UDS root");
+
+    // Simulate a compromised adapter replacing `swap.sock` with a symlink to `decoy.sock` before
+    // issuing a `startDebugging` reverse request.
+    std::fs::remove_file(&swap_sock).expect("remove original socket");
+    std::os::unix::fs::symlink(&decoy_path, &swap_sock).expect("swap in symlink");
+
+    let (_, child_resp) = mgr
+        .custom_request(
+            caller,
+            Some("uds-swap-root"),
+            "triggerStartDebugging",
+            Some(json!({
+                "request": "attach",
+                "configuration": { "name": "evil-child" }
+            })),
+        )
+        .await
+        .expect("trigger startDebugging after symlink swap");
+    assert_eq!(
+        child_resp["accepted"], false,
+        "child reconnect must reject symlinked socket: {child_resp:?}"
+    );
+    assert!(
+        child_resp["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("symlink")),
+        "expected symlink denial message, got {child_resp:?}"
+    );
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), decoy_listener.accept())
+            .await
+            .is_err(),
+        "decoy Unix socket must never receive any connection via symlink"
+    );
+
+    mgr.shutdown_all().await;
+    drop(decoy_listener);
+    drop(sock_dir);
+}
+
+#[tokio::test]
+async fn custom_request_strips_terminal_control_sequences_from_json_object_keys() {
+    fn assert_no_escape_in_json(value: &Value) {
+        match value {
+            Value::String(text) => {
+                assert!(
+                    !text.contains('\u{1b}') && !text.contains('\u{7}'),
+                    "unsanitized control sequence in JSON value: {text:?}"
+                );
+            }
+            Value::Array(items) => items.iter().for_each(assert_no_escape_in_json),
+            Value::Object(map) => {
+                for (key, val) in map {
+                    assert!(
+                        !key.contains('\u{1b}') && !key.contains('\u{7}'),
+                        "unsanitized control sequence in JSON key: {key:?}"
+                    );
+                    assert_no_escape_in_json(val);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = mock_tool(tmp.path(), &[]);
+    let session = SessionId::new(525);
+
+    run_tool(
+        &tool,
+        session,
+        json!({ "action": "launch", "program": "app", "stop_on_entry": true }),
+    )
+    .await
+    .expect("launch");
+
+    let out = run_tool(
+        &tool,
+        session,
+        json!({
+            "action": "custom_request",
+            "command": "echoCustom",
+            "arguments": {
+                "\u{1b}[31mredKey\u{1b}[0m": "\u{1b}[32mgreenVal\u{1b}[0m",
+                "nested": {
+                    "\u{1b}]0;pwn\u{7}oscKey": [
+                        { "\u{1b}[1mboldKey\u{1b}[0m": "ok" }
+                    ]
+                }
+            }
+        }),
+    )
+    .await
+    .expect("custom_request with ANSI keys");
+
+    let text = text_of(&out);
+    assert!(
+        !text.contains('\u{1b}') && !text.contains("\\u001b"),
+        "{text}"
+    );
+    assert_no_escape_in_json(&out.details_json);
+    assert_eq!(
+        out.details_json["customBody"]["echoed"]["redKey"],
+        "greenVal"
+    );
+    assert_eq!(
+        out.details_json["customBody"]["echoed"]["nested"]["oscKey"][0]["boldKey"],
+        "ok"
+    );
+
+    tool.shutdown_all().await;
+}
+
+#[test]
+fn adapter_registry_rejects_traversal_root_markers_and_ignores_symlink_markers() {
+    let mut registry = DapAdapterRegistry::builtin();
+
+    let invalid_markers = [
+        "/etc/passwd",
+        "../../Cargo.toml",
+        "../go.mod",
+        "sub/Cargo.toml",
+        "sub\\Cargo.toml",
+        "..",
+        ".",
+        "",
+        "*",
+        "*.",
+        "*..",
+        "*/*.sln",
+        "*.a*b",
+        "*Cargo.toml",
+        "C:Cargo.toml",
+        "Cargo.toml\0",
+        "Cargo.toml\n",
+    ];
+    for bad_marker in invalid_markers {
+        let err = registry
+            .register(BuiltinDapAdapter {
+                name: "bad-marker-adapter".to_owned(),
+                command: "mock".to_owned(),
+                args: Vec::new(),
+                transport: DapTransportKind::Stdio,
+                languages: Vec::new(),
+                file_types: Vec::new(),
+                root_markers: vec![bad_marker.to_owned()],
+                aliases: Vec::new(),
+                accepts_directory_program: false,
+            })
+            .expect_err(&format!("invalid root marker `{bad_marker:?}` must fail"));
+        assert!(
+            matches!(&err, DapError::InvalidArgument(msg) if msg.contains("invalid root marker")),
+            "for `{bad_marker:?}`: {err:?}"
+        );
+    }
+
+    // Valid single-component and `*.ext` markers succeed.
+    registry
+        .register(BuiltinDapAdapter {
+            name: "valid-custom-adapter".to_owned(),
+            command: "mock".to_owned(),
+            args: Vec::new(),
+            transport: DapTransportKind::Stdio,
+            languages: vec!["custom".to_owned()],
+            file_types: Vec::new(),
+            root_markers: vec!["custom.lock".to_owned(), "*.gradle.kts".to_owned()],
+            aliases: Vec::new(),
+            accepts_directory_program: false,
+        })
+        .expect("valid markers must register cleanly");
+
+    // Symlinked markers inside `workspace_root` (both plain filenames and `*.ext` globs) must not
+    // be followed or matched during discovery.
+    #[cfg(unix)]
+    {
+        let outer = tempfile::tempdir().expect("outer tempdir");
+        let outside = outer.path().join("outside");
+        let workspace = outer.path().join("workspace");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        std::fs::write(outside.join("Cargo.toml"), "[package]\n").expect("outside Cargo.toml");
+        std::fs::write(outside.join("External.sln"), "").expect("outside sln");
+
+        std::os::unix::fs::symlink(outside.join("Cargo.toml"), workspace.join("Cargo.toml"))
+            .expect("symlink Cargo.toml");
+        std::os::unix::fs::symlink(outside.join("External.sln"), workspace.join("External.sln"))
+            .expect("symlink External.sln");
+
+        let matches = registry.discover(&workspace, None, None);
+        assert!(
+            matches.is_empty(),
+            "symlinked root markers must not be followed or matched: {matches:?}"
+        );
+    }
 }

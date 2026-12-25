@@ -12,15 +12,15 @@ use super::SOCKET_ADAPTER_STDIO;
 #[cfg(unix)]
 use super::transport::{
     OwnedUnixSocket, allocate_private_socket_dir, connect_unix_stream,
-    validate_confined_explicit_socket_path, validate_unix_socket_path,
+    reject_existing_unix_socket_symlink, validate_unix_socket_path,
     wait_for_unix_adapter_and_connect,
 };
 use super::{
     ChildConnectEndpoint, DEFAULT_SOCKET_READY_TIMEOUT, DapClient, DapClientConfig,
     SupervisedAdapterProcess, TCP_ADAPTER_STDIO,
     transport::{
-        connect_tcp_stream, substitute_transport_args, validate_dap_tcp_target,
-        wait_for_tcp_adapter_and_connect,
+        connect_tcp_stream, ensure_tcp_port_available, substitute_transport_args,
+        validate_dap_tcp_target, wait_for_tcp_adapter_and_connect,
     },
 };
 use crate::{error::DapError, policy::DapAdapterPrincipal};
@@ -135,9 +135,20 @@ impl DapClient {
     ) -> Result<Self, DapError> {
         if let Some(ref active) = principal {
             active.check_active()?;
+            if !active.granted_caps.flags.network_connect {
+                return Err(DapError::CapabilityDenied {
+                    action: "spawn_dap_tcp".to_owned(),
+                    reason:
+                        "DAP TCP adapter spawn requires `network_connect` capability on principal"
+                            .to_owned(),
+                });
+            }
         }
-        let _validated =
+        let validated =
             validate_dap_tcp_target(host, requested_port.unwrap_or(1), allow_non_loopback)?;
+        if requested_port.is_some() {
+            ensure_tcp_port_available(&validated)?;
+        }
 
         let rendered_args =
             substitute_transport_args(args, Some(requested_port.unwrap_or(0)), None);
@@ -234,13 +245,18 @@ impl DapClient {
         config: DapClientConfig,
     ) -> Result<Self, DapError> {
         principal.check_active()?;
-        let _validated =
+        let validated =
             validate_dap_tcp_target(host, requested_port.unwrap_or(1), allow_non_loopback)?;
         if policy.allowed_env.is_empty() {
             policy = policy.with_allowed_env(config.allowed_env.clone());
         }
-        policy = policy.with_allow_network(true);
+        policy = policy
+            .with_allow_network(true)
+            .with_allow_unix_sockets(false);
         principal.validate_confinement_policy(&policy)?;
+        if requested_port.is_some() {
+            ensure_tcp_port_available(&validated)?;
+        }
 
         let rendered_args =
             substitute_transport_args(args, Some(requested_port.unwrap_or(0)), None);
@@ -366,10 +382,19 @@ impl DapClient {
     ) -> Result<Self, DapError> {
         if let Some(ref active) = principal {
             active.check_active()?;
+            if !active.granted_caps.flags.network_connect {
+                return Err(DapError::CapabilityDenied {
+                    action: "spawn_dap_unix_socket".to_owned(),
+                    reason:
+                        "DAP Unix socket adapter spawn requires `network_connect` capability on principal"
+                            .to_owned(),
+                });
+            }
         }
         let adapter_name = adapter_name.into();
         let (socket_path, owned_guard) = if let Some(path) = requested_socket_path {
             validate_unix_socket_path(&path)?;
+            reject_existing_unix_socket_symlink(&path)?;
             (path, OwnedSocketGuard(None))
         } else {
             let owned = allocate_private_socket_dir()?;
@@ -440,83 +465,28 @@ impl DapClient {
         ))
     }
 
-    /// Spawn an OS-confined Unix-socket DAP adapter. Enforces `principal.validate_confinement_policy`
-    /// fail-closed (requiring writable private `0700` socket directory + network authority on the
-    /// principal).
+    /// Attempt to spawn an OS-confined Unix-socket DAP adapter.
     ///
-    /// When `requested_socket_path` is `None`, allocates an unpredictable `0700` private directory
-    /// and grants read-write access ONLY to that single private directory (never `/tmp`). When
-    /// `requested_socket_path` is `Some`, fails closed unless its parent is a verified `0700`
-    /// private directory already explicitly authorized in `policy.read_write_paths`.
+    /// Fails closed with [`DapError::CapabilityDenied`] because `oms-confinement` intentionally
+    /// disallows creating Unix domain socket files under Landlock (`LANDLOCK_ACCESS_FS_MAKE_SOCK`)
+    /// and macOS Seatbelt. Use [`Self::spawn_tcp_confined`], [`Self::spawn_confined`], or
+    /// [`Self::spawn_unix_socket_clean_env`] explicitly instead.
     #[cfg(unix)]
-    pub async fn spawn_unix_socket_confined(
-        adapter_name: impl Into<String>,
+    pub fn spawn_unix_socket_confined(
+        _adapter_name: impl Into<String>,
         principal: Arc<DapAdapterPrincipal>,
-        mut policy: ConfinementPolicy,
-        args: &[String],
-        requested_socket_path: Option<PathBuf>,
-        config: DapClientConfig,
-    ) -> Result<Self, DapError> {
-        principal.check_active()?;
-        let adapter_name = adapter_name.into();
-        let (socket_path, owned_guard) = if let Some(path) = requested_socket_path {
-            validate_confined_explicit_socket_path(&adapter_name, &path, &policy)?;
-            (path, OwnedSocketGuard(None))
-        } else {
-            let owned = allocate_private_socket_dir()?;
-            let path = owned.socket_path().to_path_buf();
-            policy = policy.with_read_write_path(owned.dir());
-            (path, OwnedSocketGuard(Some(owned)))
-        };
-        if policy.allowed_env.is_empty() {
-            policy = policy.with_allowed_env(config.allowed_env.clone());
-        }
-        policy = policy.with_allow_network(true);
-        principal.validate_confinement_policy(&policy)?;
-
-        let mut rendered_args = substitute_transport_args(args, None, Some(&socket_path));
-        if !args.iter().any(|arg| arg.contains("${socket}")) {
-            rendered_args.push(format!("--listen=unix:{}", socket_path.display()));
-        }
-
-        let child = spawn_confined_with_stdio(&policy, &rendered_args, SOCKET_ADAPTER_STDIO)?;
-        let pid = child.id();
-        let child_slot = Arc::new(Mutex::new(Some(child)));
-        if let Err(error) = principal.attach_child(Arc::clone(&child_slot)).await {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort cleanup when principal was concurrently revoked"
-            )]
-            let _ = SupervisedAdapterProcess::Confined(child_slot).kill().await;
-            return Err(error);
-        }
-        let process = SupervisedAdapterProcess::Confined(child_slot);
-        let ready_timeout = config.request_timeout.min(DEFAULT_SOCKET_READY_TIMEOUT);
-        let stream = match wait_for_unix_adapter_and_connect(&socket_path, &process, ready_timeout)
-            .await
-        {
-            Ok(connected) => connected,
-            Err(error) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup so failed confined UDS spawn never orphans the adapter"
-                )]
-                let _ = process.kill().await;
-                return Err(error);
-            }
-        };
-        let (reader, writer) = stream.into_split();
-        Ok(Self::from_parts(
-            adapter_name,
-            Some(principal),
-            config,
-            Box::new(writer),
-            reader,
-            pid,
-            process,
-            Some(ChildConnectEndpoint::UnixSocket(socket_path)),
-            owned_guard.take(),
-            Vec::new(),
-        ))
+        _policy: ConfinementPolicy,
+        _args: &[String],
+        _requested_socket_path: Option<PathBuf>,
+        _config: DapClientConfig,
+    ) -> std::future::Ready<Result<Self, DapError>> {
+        let result = principal.check_active().and_then(|()| {
+            Err(DapError::CapabilityDenied {
+                action: "spawn_dap_unix_socket".to_owned(),
+                reason: "Unix domain socket DAP transport cannot run under OsConfined mode because OS confinement disallows creating Unix socket files; configure CleanEnvProcess explicitly or use Stdio/Tcp transport".to_owned(),
+            })
+        });
+        drop(principal);
+        std::future::ready(result)
     }
 }

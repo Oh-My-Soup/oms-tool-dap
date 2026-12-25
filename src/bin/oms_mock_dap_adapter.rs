@@ -528,24 +528,14 @@ fn handle_request<R: BufRead, W: Write>(
 
         "stackTrace" => {
             let mut top = json!({
-                "id": TOP_FRAME_ID,
-                "name": "compute_target",
-                "source": {
-                    "name": "main.rs",
-                    "path": state.active_source,
-                },
-                "line": state.current_line,
-                "column": 5,
+                "id": TOP_FRAME_ID, "name": "compute_target",
+                "source": { "name": "main.rs", "path": state.active_source },
+                "line": state.current_line, "column": 5,
             });
             let mut bottom = json!({
-                "id": TOP_FRAME_ID + 1,
-                "name": "main",
-                "source": {
-                    "name": "main.rs",
-                    "path": state.active_source,
-                },
-                "line": 3,
-                "column": 5,
+                "id": TOP_FRAME_ID + 1, "name": "main",
+                "source": { "name": "main.rs", "path": state.active_source },
+                "line": 3, "column": 5,
             });
             if !has_flag("--no-ip-ref") {
                 if let Some(obj) = top.as_object_mut() {
@@ -555,16 +545,8 @@ fn handle_request<R: BufRead, W: Write>(
                     obj.insert("instructionPointerReference".to_owned(), json!("0x401040"));
                 }
             }
-            send_response(
-                state,
-                out,
-                request_seq,
-                "stackTrace",
-                Some(json!({
-                    "stackFrames": [top, bottom],
-                    "totalFrames": 2
-                })),
-            )?;
+            let body = json!({ "stackFrames": [top, bottom], "totalFrames": 2 });
+            send_response(state, out, request_seq, "stackTrace", Some(body))?;
         }
 
         "scopes" if args.get("frameId").and_then(Value::as_u64) != Some(TOP_FRAME_ID) => {
@@ -572,28 +554,13 @@ fn handle_request<R: BufRead, W: Write>(
         }
 
         "scopes" => {
-            send_response(
-                state,
-                out,
-                request_seq,
-                "scopes",
-                Some(json!({
-                    "scopes": [
-                        {
-                            "name": "Locals",
-                            "variablesReference": 200,
-                            "expensive": false,
-                            "presentationHint": "locals"
-                        },
-                        {
-                            "name": "Arguments",
-                            "variablesReference": 201,
-                            "expensive": false,
-                            "presentationHint": "arguments"
-                        }
-                    ]
-                })),
-            )?;
+            let body = json!({
+                "scopes": [
+                    { "name": "Locals", "variablesReference": 200, "expensive": false, "presentationHint": "locals" },
+                    { "name": "Arguments", "variablesReference": 201, "expensive": false, "presentationHint": "arguments" }
+                ]
+            });
+            send_response(state, out, request_seq, "scopes", Some(body))?;
         }
 
         "variables" => {
@@ -602,29 +569,11 @@ fn handle_request<R: BufRead, W: Write>(
                 .and_then(Value::as_u64)
                 .unwrap_or(200);
             let vars = if vref == 201 {
-                json!([
-                    {
-                        "name": "seed",
-                        "value": "7",
-                        "type": "i32",
-                        "variablesReference": 0
-                    }
-                ])
+                json!([{ "name": "seed", "value": "7", "type": "i32", "variablesReference": 0 }])
             } else {
                 json!([
-                    {
-                        "name": "counter",
-                        "value": "42",
-                        "type": "i32",
-                        "variablesReference": 0,
-                        "memoryReference": "0x7fff0000"
-                    },
-                    {
-                        "name": "tag",
-                        "value": "\"oms-dap\"",
-                        "type": "&str",
-                        "variablesReference": 0
-                    }
+                    { "name": "counter", "value": "42", "type": "i32", "variablesReference": 0, "memoryReference": "0x7fff0000" },
+                    { "name": "tag", "value": "\"oms-dap\"", "type": "&str", "variablesReference": 0 }
                 ])
             };
             send_response(
@@ -833,37 +782,51 @@ fn handle_request<R: BufRead, W: Write>(
             )?;
         }
 
+        "probeUnixSocketConnect" => {
+            #[cfg(unix)]
+            {
+                let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                let body = match std::os::unix::net::UnixStream::connect(path) {
+                    Ok(_) => json!({ "connected": true }),
+                    Err(error) => json!({
+                        "connected": false,
+                        "errorKind": format!("{:?}", error.kind()),
+                        "rawOsError": error.raw_os_error(),
+                    }),
+                };
+                send_response(
+                    state,
+                    out,
+                    request_seq,
+                    "probeUnixSocketConnect",
+                    Some(body),
+                )?;
+            }
+            #[cfg(not(unix))]
+            {
+                send_refusal(
+                    state,
+                    out,
+                    request_seq,
+                    &command,
+                    "unix sockets unsupported",
+                )?;
+            }
+        }
+
         "loadedSources" => {
-            send_response(
-                state,
-                out,
-                request_seq,
-                "loadedSources",
-                Some(json!({
-                    "sources": [{
-                        "name": "main.rs",
-                        "path": state.active_source,
-                    }]
-                })),
-            )?;
+            let body = json!({ "sources": [{ "name": "main.rs", "path": state.active_source }] });
+            send_response(state, out, request_seq, "loadedSources", Some(body))?;
         }
 
         "modules" => {
-            send_response(
-                state,
-                out,
-                request_seq,
-                "modules",
-                Some(json!({
-                    "modules": [{
-                        "id": 1,
-                        "name": "app",
-                        "path": state.program,
-                        "symbolStatus": "Symbols loaded.",
-                        "addressRange": "0x400000-0x405000"
-                    }]
-                })),
-            )?;
+            let body = json!({
+                "modules": [{
+                    "id": 1, "name": "app", "path": state.program,
+                    "symbolStatus": "Symbols loaded.", "addressRange": "0x400000-0x405000"
+                }]
+            });
+            send_response(state, out, request_seq, "modules", Some(body))?;
         }
 
         "terminate" => {
@@ -957,6 +920,10 @@ fn run_unix_server(socket_path: &str) -> io::Result<()> {
     use std::os::unix::net::UnixListener;
 
     drop(std::fs::remove_file(socket_path));
+    if let Some(target) = flag_value("--symlink-unix-socket") {
+        std::os::unix::fs::symlink(target, socket_path)?;
+        live_on();
+    }
     let listener = UnixListener::bind(socket_path)?;
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else {
@@ -971,6 +938,10 @@ fn run_unix_server(socket_path: &str) -> io::Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
+    if let Some(delay_ms) = flag_value("--exit-after-ms").and_then(|raw| raw.parse::<u64>().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        return std::process::ExitCode::from(1);
+    }
     if has_flag("--read-nothing") {
         live_on();
     }

@@ -40,8 +40,6 @@ pub(crate) use self::connection::{ReverseRequestFuture, StartDebuggingHandler};
 use self::transport::OwnedUnixSocket;
 #[cfg(unix)]
 pub use self::transport::validate_unix_socket_path;
-#[cfg(unix)]
-pub(crate) use self::transport::verify_private_socket_parent_dir;
 pub use self::{
     runtime_state::LiveDapRuntimeState,
     transport::{DEFAULT_SOCKET_READY_TIMEOUT, validate_dap_tcp_target},
@@ -403,7 +401,7 @@ impl DapClient {
 
     /// A client of an adapter that the test plays itself.
     #[cfg(test)]
-    pub(crate) fn over_streams(
+    fn over_streams(
         writer: impl AsyncWrite + Unpin + Send + 'static,
         reader: impl AsyncRead + Unpin + Send + 'static,
         config: DapClientConfig,
@@ -631,6 +629,7 @@ impl DapClient {
 
         // This also closes the input/socket of the adapter.
         self.connection_task.abort();
+        self.connection.abort_reverse_tasks();
         for task in &self.aux_tasks {
             task.abort();
         }
@@ -678,6 +677,7 @@ impl Drop for DapClient {
             task.abort();
         }
         self.connection_task.abort();
+        self.connection.abort_on_drop();
         #[cfg(unix)]
         if let Some(ref owned) = self.owned_socket {
             owned.cleanup();

@@ -245,21 +245,7 @@ impl DapSessionManager {
         let mut desired = sess.function_breakpoints.lock().await.clone();
         change(&mut desired)?;
 
-        let wire_bps: Vec<Value> = desired
-            .iter()
-            .map(|entry| {
-                let mut obj = serde_json::Map::new();
-                obj.insert("name".to_owned(), Value::String(entry.name.clone()));
-                if let Some(ref cond) = entry.condition {
-                    obj.insert("condition".to_owned(), Value::String(cond.clone()));
-                }
-                if let Some(ref hit) = entry.hit_condition {
-                    obj.insert("hitCondition".to_owned(), Value::String(hit.clone()));
-                }
-                Value::Object(obj)
-            })
-            .collect();
-        let args = json!({ "breakpoints": wire_bps });
+        let args = serialize_function_breakpoints(&desired);
         let body = sess
             .client
             .send_request("setFunctionBreakpoints", Some(args.clone()), None)
@@ -391,27 +377,7 @@ impl DapSessionManager {
         let mut desired = sess.instruction_breakpoints.lock().await.clone();
         change(&mut desired)?;
 
-        let wire_bps: Vec<Value> = desired
-            .iter()
-            .map(|entry| {
-                let mut obj = serde_json::Map::new();
-                obj.insert(
-                    "instructionReference".to_owned(),
-                    Value::String(entry.instruction_reference.clone()),
-                );
-                if let Some(off) = entry.offset {
-                    obj.insert("offset".to_owned(), json!(off));
-                }
-                if let Some(ref cond) = entry.condition {
-                    obj.insert("condition".to_owned(), Value::String(cond.clone()));
-                }
-                if let Some(ref hit) = entry.hit_condition {
-                    obj.insert("hitCondition".to_owned(), Value::String(hit.clone()));
-                }
-                Value::Object(obj)
-            })
-            .collect();
-        let args = json!({ "breakpoints": wire_bps });
+        let args = serialize_instruction_breakpoints(&desired);
         let body = sess
             .client
             .send_request("setInstructionBreakpoints", Some(args.clone()), None)
@@ -572,27 +538,7 @@ impl DapSessionManager {
         let mut desired = sess.data_breakpoints.lock().await.clone();
         change(&mut desired)?;
 
-        let wire_bps: Vec<Value> = desired
-            .iter()
-            .map(|entry| {
-                let mut obj = serde_json::Map::new();
-                obj.insert("dataId".to_owned(), Value::String(entry.data_id.clone()));
-                if let Some(access) = entry.access_type {
-                    obj.insert(
-                        "accessType".to_owned(),
-                        Value::String(access.as_str().to_owned()),
-                    );
-                }
-                if let Some(ref cond) = entry.condition {
-                    obj.insert("condition".to_owned(), Value::String(cond.clone()));
-                }
-                if let Some(ref hit) = entry.hit_condition {
-                    obj.insert("hitCondition".to_owned(), Value::String(hit.clone()));
-                }
-                Value::Object(obj)
-            })
-            .collect();
-        let args = json!({ "breakpoints": wire_bps });
+        let args = serialize_data_breakpoints(&desired);
         let body = sess
             .client
             .send_request("setDataBreakpoints", Some(args.clone()), None)
@@ -614,4 +560,75 @@ impl DapSessionManager {
         }
         Ok(updated)
     }
+}
+
+/// Serialize `setFunctionBreakpoints` request arguments, omitting `None` optional fields.
+pub(super) fn serialize_function_breakpoints(entries: &[DapFunctionBreakpointRecord]) -> Value {
+    let wire: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".to_owned(), Value::String(entry.name.clone()));
+            if let Some(ref cond) = entry.condition {
+                obj.insert("condition".to_owned(), Value::String(cond.clone()));
+            }
+            if let Some(ref hit) = entry.hit_condition {
+                obj.insert("hitCondition".to_owned(), Value::String(hit.clone()));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    json!({ "breakpoints": wire })
+}
+
+/// Serialize `setInstructionBreakpoints` request arguments, omitting `None` optional fields.
+pub(super) fn serialize_instruction_breakpoints(
+    entries: &[DapInstructionBreakpointRecord],
+) -> Value {
+    let wire: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "instructionReference".to_owned(),
+                Value::String(entry.instruction_reference.clone()),
+            );
+            if let Some(off) = entry.offset {
+                obj.insert("offset".to_owned(), json!(off));
+            }
+            if let Some(ref cond) = entry.condition {
+                obj.insert("condition".to_owned(), Value::String(cond.clone()));
+            }
+            if let Some(ref hit) = entry.hit_condition {
+                obj.insert("hitCondition".to_owned(), Value::String(hit.clone()));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    json!({ "breakpoints": wire })
+}
+
+/// Serialize `setDataBreakpoints` request arguments, omitting `None` optional fields.
+pub(super) fn serialize_data_breakpoints(entries: &[DapDataBreakpointRecord]) -> Value {
+    let wire: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("dataId".to_owned(), Value::String(entry.data_id.clone()));
+            if let Some(access) = entry.access_type {
+                obj.insert(
+                    "accessType".to_owned(),
+                    Value::String(access.as_str().to_owned()),
+                );
+            }
+            if let Some(ref cond) = entry.condition {
+                obj.insert("condition".to_owned(), Value::String(cond.clone()));
+            }
+            if let Some(ref hit) = entry.hit_condition {
+                obj.insert("hitCondition".to_owned(), Value::String(hit.clone()));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    json!({ "breakpoints": wire })
 }

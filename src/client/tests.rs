@@ -263,6 +263,91 @@ fn parse_announced_port_extracts_standard_adapter_banners_and_rejects_zero() {
     );
     assert_eq!(parse_announced_port("Listening on port 0\n"), None);
     assert_eq!(parse_announced_port("no port here\n"), None);
+    assert_eq!(
+        parse_announced_port("error: failed binding 127.0.0.1:4711: address already in use\n"),
+        None
+    );
+    assert_eq!(
+        parse_announced_port("failed to listen on port 4711\n"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn dropping_client_aborts_inflight_start_debugging_reverse_tasks() {
+    use tokio::sync::oneshot;
+
+    struct SignalOnDrop(Option<oneshot::Sender<()>>);
+    impl Drop for SignalOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _sent = tx.send(());
+            }
+        }
+    }
+
+    let (mut adapter, client) = connect(4096);
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+    let started_slot = std::sync::Mutex::new(Some(started_tx));
+    let dropped_slot = std::sync::Mutex::new(Some(dropped_tx));
+
+    client.set_start_debugging_handler(Arc::new(move |_args| {
+        let started = started_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let dropped = dropped_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        Box::pin(async move {
+            let _guard = SignalOnDrop(dropped);
+            if let Some(tx) = started {
+                let _sent = tx.send(());
+            }
+            std::future::pending::<Result<Value, DapError>>().await
+        })
+    }));
+
+    adapter
+        .send(&DapWireMessage::Request {
+            seq: 99,
+            command: "startDebugging".to_owned(),
+            arguments: Some(json!({ "request": "attach", "configuration": {} })),
+        })
+        .await;
+
+    timeout(DEADLINE, started_rx)
+        .await
+        .expect("reverse task must start")
+        .expect("started signal");
+
+    // Drop the client WITHOUT calling `disconnect_and_kill()`.
+    drop(client);
+
+    timeout(Duration::from_secs(2), dropped_rx)
+        .await
+        .expect("in-flight startDebugging task must be aborted promptly on Drop")
+        .expect("drop guard signaled");
+}
+
+#[test]
+fn ensure_tcp_port_available_rejects_already_bound_loopback_port() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+    let busy_port = listener.local_addr().expect("local addr").port();
+    let busy_target = format!("127.0.0.1:{busy_port}");
+
+    let err = transport::ensure_tcp_port_available(&busy_target)
+        .expect_err("already-bound TCP port must be rejected fail-closed");
+    assert!(
+        matches!(&err, DapError::TransportClosed(msg) if msg.contains("already in use")),
+        "{err:?}"
+    );
+
+    drop(listener);
+    transport::ensure_tcp_port_available(&busy_target)
+        .expect("freed TCP port must pass availability check");
 }
 
 #[tokio::test]

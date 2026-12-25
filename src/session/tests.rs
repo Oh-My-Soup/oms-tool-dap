@@ -489,3 +489,274 @@ async fn concurrent_parent_and_child_breakpoint_mutations_converge_without_races
     assert_eq!(parent_lines, vec![10, 20]);
     assert_eq!(child_lines, vec![10, 20]);
 }
+
+#[test]
+fn build_confinement_policy_disables_unix_sockets_even_when_network_enabled() {
+    use oms_contracts::AuthorizationDomain;
+    use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
+
+    use crate::policy::DapAdapterPrincipal;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config = DapClientConfig::for_workspace(tmp.path());
+    let mgr = DapSessionManager::new(tmp.path(), config.clone(), DapExecutionMode::OsConfined)
+        .expect("manager");
+
+    for allow_net in [false, true] {
+        let mut flags = CapFlags::empty();
+        flags.fs_read = true;
+        flags.process_spawn = true;
+        flags.network_connect = allow_net;
+        flags.delegate = true;
+        let caps = CapabilitySet {
+            flags,
+            resource_scope: ResourceScope::Single(5),
+            secret_scope: ResourceScope::Empty,
+        };
+        let principal = DapAdapterPrincipal::attenuate(
+            "mock",
+            CALLER,
+            AuthorizationDomain::new("dap-spawner-policy-check").expect("domain"),
+            caps,
+            caps,
+        )
+        .expect("attenuate");
+
+        let policy = mgr.build_confinement_policy(
+            Path::new("/usr/bin/true"),
+            tmp.path(),
+            &principal,
+            &config,
+        );
+        assert_eq!(policy.allow_network, allow_net);
+        assert!(
+            !policy.allow_unix_sockets,
+            "confinement policy must disable AF_UNIX sockets (allow_network={allow_net})"
+        );
+        principal
+            .validate_confinement_policy(&policy)
+            .expect("built policy must pass principal validation");
+    }
+}
+
+#[tokio::test]
+async fn child_breakpoint_replay_omits_unset_optional_fields_instead_of_null() {
+    use crate::types::{
+        DapBreakpointRecord, DapCapabilities, DapDataBreakpointAccessType, DapDataBreakpointRecord,
+        DapFunctionBreakpointRecord, DapInstructionBreakpointRecord,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mgr = DapSessionManager::new(
+        tmp.path(),
+        DapClientConfig::for_workspace(tmp.path()),
+        DapExecutionMode::OsConfined,
+    )
+    .expect("manager");
+
+    let (_root_adapter, root_client) = connect();
+    let (mut child_adapter, child_client) = connect();
+    child_client
+        .set_capabilities(DapCapabilities {
+            supports_function_breakpoints: true,
+            supports_instruction_breakpoints: true,
+            supports_data_breakpoints: true,
+            ..DapCapabilities::default()
+        })
+        .await;
+
+    let tree_lock = Arc::new(Mutex::new(()));
+    let mut source_bps = BTreeMap::new();
+    source_bps.insert(
+        tmp.path().join("main.rs"),
+        vec![
+            DapBreakpointRecord {
+                id: Some(1),
+                verified: true,
+                line: 10,
+                condition: None,
+                hit_condition: None,
+                message: None,
+            },
+            DapBreakpointRecord {
+                id: Some(2),
+                verified: true,
+                line: 20,
+                condition: Some("x > 1".to_owned()),
+                hit_condition: Some("== 2".to_owned()),
+                message: None,
+            },
+        ],
+    );
+
+    let root = Arc::new(ManagedDapSession {
+        dap_session_id: "replay-root".to_owned(),
+        owner_oms_session: CALLER,
+        adapter_name: "fake".to_owned(),
+        cwd: tmp.path().to_path_buf(),
+        program: Some(tmp.path().join("app")),
+        client: Arc::new(root_client),
+        parent_session_id: None,
+        root_session_id: "replay-root".to_owned(),
+        depth: 0,
+        child_session_ids: Mutex::new(vec!["replay-child".to_owned()]),
+        pending_children: AtomicUsize::new(0),
+        tearing_down: AtomicBool::new(false),
+        source_breakpoints: Mutex::new(source_bps),
+        function_breakpoints: Mutex::new(vec![
+            DapFunctionBreakpointRecord {
+                id: Some(3),
+                verified: true,
+                name: "plain_fn".to_owned(),
+                condition: None,
+                hit_condition: None,
+                message: None,
+            },
+            DapFunctionBreakpointRecord {
+                id: Some(4),
+                verified: true,
+                name: "cond_fn".to_owned(),
+                condition: Some("flag".to_owned()),
+                hit_condition: Some("3".to_owned()),
+                message: None,
+            },
+        ]),
+        instruction_breakpoints: Mutex::new(vec![
+            DapInstructionBreakpointRecord {
+                id: Some(5),
+                verified: true,
+                instruction_reference: "0x401000".to_owned(),
+                offset: None,
+                condition: None,
+                hit_condition: None,
+                message: None,
+            },
+            DapInstructionBreakpointRecord {
+                id: Some(6),
+                verified: true,
+                instruction_reference: "0x402000".to_owned(),
+                offset: Some(4),
+                condition: Some("r0 == 1".to_owned()),
+                hit_condition: Some("2".to_owned()),
+                message: None,
+            },
+        ]),
+        data_breakpoints: Mutex::new(vec![
+            DapDataBreakpointRecord {
+                id: Some(7),
+                verified: true,
+                data_id: "watch:plain".to_owned(),
+                access_type: None,
+                condition: None,
+                hit_condition: None,
+                message: None,
+            },
+            DapDataBreakpointRecord {
+                id: Some(8),
+                verified: true,
+                data_id: "watch:typed".to_owned(),
+                access_type: Some(DapDataBreakpointAccessType::ReadWrite),
+                condition: Some("v != 0".to_owned()),
+                hit_condition: Some("1".to_owned()),
+                message: None,
+            },
+        ]),
+        tree_breakpoint_change: Arc::clone(&tree_lock),
+        ready_for_breakpoints: AtomicBool::new(true),
+    });
+
+    let child = Arc::new(ManagedDapSession {
+        dap_session_id: "replay-child".to_owned(),
+        owner_oms_session: CALLER,
+        adapter_name: "fake".to_owned(),
+        cwd: tmp.path().to_path_buf(),
+        program: None,
+        client: Arc::new(child_client),
+        parent_session_id: Some("replay-root".to_owned()),
+        root_session_id: "replay-root".to_owned(),
+        depth: 1,
+        child_session_ids: Mutex::new(Vec::new()),
+        pending_children: AtomicUsize::new(0),
+        tearing_down: AtomicBool::new(false),
+        source_breakpoints: Mutex::new(BTreeMap::new()),
+        function_breakpoints: Mutex::new(Vec::new()),
+        instruction_breakpoints: Mutex::new(Vec::new()),
+        data_breakpoints: Mutex::new(Vec::new()),
+        tree_breakpoint_change: tree_lock,
+        ready_for_breakpoints: AtomicBool::new(false),
+    });
+
+    let serve_child = async {
+        let src_args = child_adapter
+            .answer(
+                "setBreakpoints",
+                Ok(json!({ "breakpoints": [{ "verified": true, "line": 10 }, { "verified": true, "line": 20 }] })),
+            )
+            .await;
+        let fn_args = child_adapter
+            .answer(
+                "setFunctionBreakpoints",
+                Ok(json!({ "breakpoints": [{ "verified": true }, { "verified": true }] })),
+            )
+            .await;
+        let ins_args = child_adapter
+            .answer(
+                "setInstructionBreakpoints",
+                Ok(json!({ "breakpoints": [{ "verified": true }, { "verified": true }] })),
+            )
+            .await;
+        let data_args = child_adapter
+            .answer(
+                "setDataBreakpoints",
+                Ok(json!({ "breakpoints": [{ "verified": true }, { "verified": true }] })),
+            )
+            .await;
+        (src_args, fn_args, ins_args, data_args)
+    };
+
+    let ((), (src_args, fn_args, ins_args, data_args)) = tokio::join!(
+        mgr.state.apply_root_breakpoints_to_child(&root, &child),
+        serve_child
+    );
+
+    // Every `None` optional field must be OMITTED (never serialized as JSON `null`).
+    let src_plain = src_args["breakpoints"][0].as_object().expect("src obj");
+    assert_eq!(src_plain.get("line"), Some(&json!(10)));
+    assert!(!src_plain.contains_key("condition"));
+    assert!(!src_plain.contains_key("hitCondition"));
+
+    let fn_plain = fn_args["breakpoints"][0].as_object().expect("fn obj");
+    assert_eq!(fn_plain.get("name"), Some(&json!("plain_fn")));
+    assert!(!fn_plain.contains_key("condition"));
+    assert!(!fn_plain.contains_key("hitCondition"));
+    let fn_cond = fn_args["breakpoints"][1].as_object().expect("fn cond obj");
+    assert_eq!(fn_cond.get("condition"), Some(&json!("flag")));
+    assert_eq!(fn_cond.get("hitCondition"), Some(&json!("3")));
+
+    let ins_plain = ins_args["breakpoints"][0].as_object().expect("ins obj");
+    assert_eq!(
+        ins_plain.get("instructionReference"),
+        Some(&json!("0x401000"))
+    );
+    assert!(!ins_plain.contains_key("offset"));
+    assert!(!ins_plain.contains_key("condition"));
+    assert!(!ins_plain.contains_key("hitCondition"));
+    let ins_cond = ins_args["breakpoints"][1]
+        .as_object()
+        .expect("ins cond obj");
+    assert_eq!(ins_cond.get("offset"), Some(&json!(4)));
+    assert_eq!(ins_cond.get("condition"), Some(&json!("r0 == 1")));
+    assert_eq!(ins_cond.get("hitCondition"), Some(&json!("2")));
+
+    let data_plain = data_args["breakpoints"][0].as_object().expect("data obj");
+    assert_eq!(data_plain.get("dataId"), Some(&json!("watch:plain")));
+    assert!(!data_plain.contains_key("accessType"));
+    assert!(!data_plain.contains_key("condition"));
+    assert!(!data_plain.contains_key("hitCondition"));
+    let data_typed = data_args["breakpoints"][1]
+        .as_object()
+        .expect("data typed obj");
+    assert_eq!(data_typed.get("accessType"), Some(&json!("readWrite")));
+    assert_eq!(data_typed.get("condition"), Some(&json!("v != 0")));
+    assert_eq!(data_typed.get("hitCondition"), Some(&json!("1")));
+}

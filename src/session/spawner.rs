@@ -5,8 +5,6 @@ use std::{path::Path, sync::Arc};
 use oms_confinement::ConfinementPolicy;
 
 use super::{AdapterRuntime, DapExecutionMode, DapSessionManager};
-#[cfg(unix)]
-use crate::client::verify_private_socket_parent_dir;
 use crate::{
     client::{DapClient, DapClientConfig},
     error::DapError,
@@ -178,47 +176,10 @@ impl DapSessionManager {
                     .await?
                 }
                 DapExecutionMode::OsConfined => {
-                    let principal = require_confined_principal(principal)?;
-                    let mut policy = self.build_confinement_policy(
-                        adapter_program,
-                        cwd,
-                        &principal,
-                        &client_config,
-                    );
-                    let resolved_socket_path = if let Some(explicit_path) = path.as_deref() {
-                        let raw =
-                            explicit_path
-                                .to_str()
-                                .ok_or_else(|| DapError::InvalidPolicy {
-                                    adapter_id: adapter_name.to_owned(),
-                                    reason: "confined Unix socket path must be valid UTF-8"
-                                        .to_owned(),
-                                })?;
-                        let contained = self.state.workspace.resolve_contained_path(raw)?;
-                        let Some(parent) = contained.parent() else {
-                            return Err(DapError::InvalidPolicy {
-                                adapter_id: adapter_name.to_owned(),
-                                reason: format!(
-                                    "confined Unix socket path `{}` has no parent directory",
-                                    contained.display()
-                                ),
-                            });
-                        };
-                        let canon_parent = verify_private_socket_parent_dir(adapter_name, parent)?;
-                        policy = policy.with_read_write_path(canon_parent);
-                        Some(contained)
-                    } else {
-                        None
-                    };
-                    DapClient::spawn_unix_socket_confined(
-                        adapter_name,
-                        principal,
-                        policy,
-                        adapter_args,
-                        resolved_socket_path,
-                        client_config,
-                    )
-                    .await?
+                    return Err(DapError::CapabilityDenied {
+                        action: "spawn_dap_unix_socket".to_owned(),
+                        reason: "Unix domain socket DAP transport cannot run under OsConfined mode because OS confinement disallows creating Unix socket files; configure CleanEnvProcess explicitly or use Stdio/Tcp transport".to_owned(),
+                    });
                 }
             },
 
@@ -233,7 +194,7 @@ impl DapSessionManager {
         Ok(Arc::new(client))
     }
 
-    fn build_confinement_policy(
+    pub(super) fn build_confinement_policy(
         &self,
         adapter_program: &Path,
         cwd: &Path,
@@ -242,6 +203,7 @@ impl DapSessionManager {
     ) -> ConfinementPolicy {
         let mut policy = ConfinementPolicy::new(adapter_program, principal.auth_domain.as_str())
             .with_allow_network(principal.granted_caps.flags.network_connect)
+            .with_allow_unix_sockets(false)
             .with_allow_subprocess(false)
             .with_allowed_env(client_config.allowed_env.clone());
         if self.state.workspace.as_path().is_dir() {

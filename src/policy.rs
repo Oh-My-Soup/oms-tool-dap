@@ -11,8 +11,8 @@ use std::{
 
 use oms_confinement::{ChildSlot, ConfinementPolicy, RevocableChildren, Revoked, TreeSlot};
 use oms_contracts::{
-    ApprovalSeverity, AuthorizationDomain, CapabilitySpec, FsConstraints, RelativeResourcePath,
-    ResourceHandleId, SchedulingClass, SessionId,
+    ApprovalSeverity, AuthorizationDomain, CapabilitySpec, FsConstraints, HOST_FILESYSTEM_HANDLE,
+    RelativeResourcePath, ResourceHandleId, SchedulingClass, SessionId,
 };
 use oms_kernel::{
     AuthorityLayers, CapFlags, CapabilitySet, KernelError, ResourceScope, admit_capability,
@@ -506,14 +506,25 @@ pub(crate) fn authorize_confined_socket_from_specs(
         }
     }
     if needs_fs_write {
-        let has_fs_write = granted_specs
-            .iter()
-            .any(|spec| matches!(spec, CapabilitySpec::FsWrite { .. }));
+        let has_fs_write = granted_specs.iter().any(|spec| {
+            matches!(
+                spec,
+                CapabilitySpec::FsWrite {
+                    root_handle,
+                    subpath,
+                    max_write_bytes: None,
+                } if matches!(
+                    root_handle.as_str(),
+                    WORKSPACE_ROOT_HANDLE | HOST_FILESYSTEM_HANDLE
+                ) && subpath.as_ref().is_none_or(RelativeResourcePath::is_root)
+            )
+        });
         if !has_fs_write {
             return Err(DapError::CapabilityDenied {
                 action: action.as_str().to_owned(),
-                reason: "confined Unix socket DAP adapter requires an explicit `FsWrite` grant"
-                    .to_owned(),
+                reason: format!(
+                    "confined socket DAP adapter requires an unrestricted `FsWrite` grant on `{WORKSPACE_ROOT_HANDLE}` or `{HOST_FILESYSTEM_HANDLE}`"
+                ),
             });
         }
     }
@@ -723,6 +734,13 @@ impl DapAdapterPrincipal {
             return Err(DapError::InvalidPolicy {
                 adapter_id: self.adapter_id.clone(),
                 reason: "confinement policy enables allow_network without granted network_connect"
+                    .to_owned(),
+            });
+        }
+        if policy.allow_network && policy.allow_unix_sockets {
+            return Err(DapError::InvalidPolicy {
+                adapter_id: self.adapter_id.clone(),
+                reason: "confinement policy must disable allow_unix_sockets when allow_network is enabled"
                     .to_owned(),
             });
         }

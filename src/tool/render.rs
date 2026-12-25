@@ -245,16 +245,26 @@ pub(super) fn format_disassembly(instructions: &[DapDisassembledInstruction]) ->
 }
 
 pub(super) fn format_custom_response(command: &str, body: &Value) -> String {
-    let serialized = serde_json::to_string_pretty(body).unwrap_or_else(|_| "null".to_owned());
+    let mut clean = body.clone();
+    sanitize_strings(&mut clean);
+    let serialized = serde_json::to_string_pretty(&clean).unwrap_or_else(|_| "null".to_owned());
     format!("{command} response:\n{serialized}")
 }
 
-/// Remove terminal control sequences from every string in `value`.
+/// Remove terminal control sequences from every string and object key in `value`.
 fn sanitize_strings(value: &mut Value) {
     match value {
         Value::String(text) => *text = sanitize_terminal_text(text),
         Value::Array(items) => items.iter_mut().for_each(sanitize_strings),
-        Value::Object(fields) => fields.values_mut().for_each(sanitize_strings),
+        Value::Object(fields) => {
+            let previous = std::mem::take(fields);
+            let mut sanitized = serde_json::Map::with_capacity(previous.len());
+            for (key, mut val) in previous {
+                sanitize_strings(&mut val);
+                sanitized.insert(sanitize_terminal_text(&key), val);
+            }
+            *fields = sanitized;
+        }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }

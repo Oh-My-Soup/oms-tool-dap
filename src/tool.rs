@@ -56,31 +56,32 @@ pub const DAP_TOOL_ID: &str = "debug";
 enum PrincipalProfile {
     ConfinedStdio,
     ConfinedTcp,
-    ConfinedUnixSocket,
     Unconfined,
 }
 
 impl PrincipalProfile {
-    const fn for_launch(execution_mode: DapExecutionMode, transport: &DapTransport) -> Self {
+    const fn for_launch(
+        execution_mode: DapExecutionMode,
+        transport: &DapTransport,
+    ) -> Option<Self> {
         match execution_mode {
-            DapExecutionMode::CleanEnvProcess => Self::Unconfined,
+            DapExecutionMode::CleanEnvProcess => Some(Self::Unconfined),
             DapExecutionMode::OsConfined => match transport {
-                DapTransport::Stdio => Self::ConfinedStdio,
-                DapTransport::Tcp { .. } => Self::ConfinedTcp,
-                DapTransport::UnixSocket { .. } => Self::ConfinedUnixSocket,
+                DapTransport::Stdio => Some(Self::ConfinedStdio),
+                DapTransport::Tcp { .. } => Some(Self::ConfinedTcp),
+                DapTransport::UnixSocket { .. } => None,
             },
         }
     }
 }
 
 /// Principals of one OMS session, kept separate by confinement and transport profile so stdio
-/// confined adapters never inherit socket/write rights, confined adapters never inherit
-/// unconfined capabilities, and revocation kills every adapter started for the session.
+/// confined adapters never inherit socket rights, confined adapters never inherit unconfined
+/// capabilities, and revocation kills every adapter started for the session.
 #[derive(Default)]
 struct SessionPrincipals {
     confined_stdio: Option<Arc<DapAdapterPrincipal>>,
     confined_tcp: Option<Arc<DapAdapterPrincipal>>,
-    confined_unix_socket: Option<Arc<DapAdapterPrincipal>>,
     unconfined: Option<Arc<DapAdapterPrincipal>>,
 }
 
@@ -89,7 +90,6 @@ impl SessionPrincipals {
         match profile {
             PrincipalProfile::ConfinedStdio => self.confined_stdio.as_ref(),
             PrincipalProfile::ConfinedTcp => self.confined_tcp.as_ref(),
-            PrincipalProfile::ConfinedUnixSocket => self.confined_unix_socket.as_ref(),
             PrincipalProfile::Unconfined => self.unconfined.as_ref(),
         }
     }
@@ -98,7 +98,6 @@ impl SessionPrincipals {
         match profile {
             PrincipalProfile::ConfinedStdio => &mut self.confined_stdio,
             PrincipalProfile::ConfinedTcp => &mut self.confined_tcp,
-            PrincipalProfile::ConfinedUnixSocket => &mut self.confined_unix_socket,
             PrincipalProfile::Unconfined => &mut self.unconfined,
         }
     }
@@ -107,7 +106,6 @@ impl SessionPrincipals {
         self.confined_stdio
             .iter()
             .chain(self.confined_tcp.iter())
-            .chain(self.confined_unix_socket.iter())
             .chain(self.unconfined.iter())
     }
 }
@@ -305,23 +303,28 @@ impl DapTool {
     }
 
     /// Enforce kernel-layer and invocation-grant requirements for OS-confined socket adapters
-    /// (TCP requires `network_connect`; Unix socket additionally requires `fs_write`).
+    /// (TCP requires `network_connect`; confined Unix domain sockets fail closed).
     fn authorize_confined_transport(
         &self,
         invocation: &ToolInvocation,
         action: DebugAction,
         transport: &DapTransport,
     ) -> Result<(), DapError> {
-        let needs_network = !matches!(transport, DapTransport::Stdio);
-        let needs_fs_write = matches!(transport, DapTransport::UnixSocket { .. });
-        if !needs_network && !needs_fs_write {
+        if matches!(transport, DapTransport::UnixSocket { .. }) {
+            return Err(DapError::CapabilityDenied {
+                action: action.as_str().to_owned(),
+                reason: "Unix domain socket DAP transport cannot run under OsConfined mode because OS confinement disallows creating Unix socket files; configure CleanEnvProcess explicitly or use Stdio/Tcp transport".to_owned(),
+            });
+        }
+        let needs_network = matches!(transport, DapTransport::Tcp { .. });
+        if !needs_network {
             return Ok(());
         }
         if let Some(ref layers) = self.config.authority_layers {
             authorize_confined_socket_with_kernel(
                 action,
                 needs_network,
-                needs_fs_write,
+                false,
                 layers,
                 self.config.workspace_scope,
             )?;
@@ -330,7 +333,7 @@ impl DapTool {
             authorize_confined_socket_from_specs(
                 action,
                 needs_network,
-                needs_fs_write,
+                false,
                 &invocation.granted_capabilities,
             )?;
         }
@@ -349,7 +352,12 @@ impl DapTool {
         execution_mode: DapExecutionMode,
         transport: &DapTransport,
     ) -> Result<Arc<DapAdapterPrincipal>, DapError> {
-        let profile = PrincipalProfile::for_launch(execution_mode, transport);
+        let Some(profile) = PrincipalProfile::for_launch(execution_mode, transport) else {
+            return Err(DapError::CapabilityDenied {
+                action: "spawn_dap_adapter".to_owned(),
+                reason: "Unix domain socket DAP transport cannot run under OsConfined mode because OS confinement disallows creating Unix socket files; configure CleanEnvProcess explicitly or use Stdio/Tcp transport".to_owned(),
+            });
+        };
         let mut authority = self.authority.lock().await;
         if authority.revoked.contains(&session_id) {
             return Err(DapError::Revoked {
@@ -372,9 +380,6 @@ impl DapTool {
             PrincipalProfile::ConfinedTcp => {
                 confined_socket_kernel_capability_set(self.config.workspace_scope, true, false)
             }
-            PrincipalProfile::ConfinedUnixSocket => {
-                confined_socket_kernel_capability_set(self.config.workspace_scope, true, true)
-            }
             PrincipalProfile::Unconfined => {
                 unconfined_kernel_capability_set(self.config.workspace_scope)
             }
@@ -391,9 +396,6 @@ impl DapTool {
         let domain_name = match profile {
             PrincipalProfile::ConfinedStdio => format!("oms-tool-dap-s{}", session_id.as_u64()),
             PrincipalProfile::ConfinedTcp => format!("oms-tool-dap-tcp-s{}", session_id.as_u64()),
-            PrincipalProfile::ConfinedUnixSocket => {
-                format!("oms-tool-dap-uds-s{}", session_id.as_u64())
-            }
             PrincipalProfile::Unconfined => {
                 format!("oms-tool-dap-unconfined-s{}", session_id.as_u64())
             }
@@ -505,6 +507,14 @@ impl DapToolConfig {
             return Err(DapError::CapabilityDenied {
                 action: "spawn_dap_adapter".to_owned(),
                 reason: "connect_only socket transport connects to an external unsandboxed DAP server and cannot run under OsConfined mode; configure CleanEnvProcess explicitly".to_owned(),
+            });
+        }
+        if adapter.execution_mode == DapExecutionMode::OsConfined
+            && matches!(transport, DapTransport::UnixSocket { .. })
+        {
+            return Err(DapError::CapabilityDenied {
+                action: "spawn_dap_adapter".to_owned(),
+                reason: "Unix domain socket DAP transport cannot run under OsConfined mode because OS confinement disallows creating Unix socket files; configure CleanEnvProcess explicitly or use Stdio/Tcp transport".to_owned(),
             });
         }
         Ok(adapter)
@@ -624,39 +634,33 @@ impl Tool for DapTool {
             }
         }
 
-        let has_socket_transport = !matches!(self.config.default_transport, DapTransport::Stdio)
-            || self
-                .config
-                .adapter_transports
-                .values()
-                .any(|transport| !matches!(transport, DapTransport::Stdio));
-        let has_unix_socket_transport = matches!(
-            self.config.default_transport,
-            DapTransport::UnixSocket { .. }
-        ) || self
-            .config
-            .adapter_transports
-            .values()
-            .any(|transport| matches!(transport, DapTransport::UnixSocket { .. }));
+        let has_confined_tcp_transport =
+            matches!(
+                self.config.default_transport,
+                DapTransport::Tcp {
+                    connect_only: false,
+                    ..
+                }
+            ) || self.config.adapter_transports.values().any(|transport| {
+                matches!(
+                    transport,
+                    DapTransport::Tcp {
+                        connect_only: false,
+                        ..
+                    }
+                )
+            });
 
         let mut required_capabilities = if has_unconfined {
             full_access_capabilities().to_vec()
         } else {
-            let mut caps = vec![CapabilitySpec::ProcessSpawn {
+            vec![CapabilitySpec::ProcessSpawn {
                 allowed_program_handles: vec![
                     static_handle(DAP_ADAPTER_PROGRAM_HANDLE),
                     static_handle(DEBUG_CONTROL_HANDLE),
                 ],
-                allow_network: has_socket_transport,
-            }];
-            if has_unix_socket_transport {
-                caps.push(CapabilitySpec::FsWrite {
-                    root_handle: root_handle.clone(),
-                    subpath: None,
-                    max_write_bytes: None,
-                });
-            }
-            caps
+                allow_network: has_confined_tcp_transport,
+            }]
         };
         required_capabilities.push(CapabilitySpec::FsRead {
             root_handle,
@@ -723,20 +727,15 @@ impl Tool for DapTool {
         if has_full_access {
             capabilities.retain(|spec| !matches!(spec, CapabilitySpec::ProcessSpawn { .. }));
             capabilities.extend(full_access_capabilities());
-        } else if let Some(ref transport) = launch_transport {
-            if !matches!(transport, DapTransport::Stdio) {
-                for spec in &mut capabilities {
-                    if let CapabilitySpec::ProcessSpawn { allow_network, .. } = spec {
-                        *allow_network = true;
-                    }
+        } else if let Some(DapTransport::Tcp {
+            connect_only: false,
+            ..
+        }) = launch_transport
+        {
+            for spec in &mut capabilities {
+                if let CapabilitySpec::ProcessSpawn { allow_network, .. } = spec {
+                    *allow_network = true;
                 }
-            }
-            if matches!(transport, DapTransport::UnixSocket { .. }) {
-                capabilities.push(CapabilitySpec::FsWrite {
-                    root_handle: static_handle(WORKSPACE_ROOT_HANDLE),
-                    subpath: None,
-                    max_write_bytes: None,
-                });
             }
         }
         if let Some(DapTransport::Tcp {

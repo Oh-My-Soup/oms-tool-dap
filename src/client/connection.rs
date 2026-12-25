@@ -443,8 +443,12 @@ impl Connection {
                                     .reverse_tasks
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner);
-                                tasks.retain(|existing| !existing.is_finished());
-                                tasks.push(handle);
+                                if self.fault.get().is_some() {
+                                    handle.abort();
+                                } else {
+                                    tasks.retain(|existing| !existing.is_finished());
+                                    tasks.push(handle);
+                                }
                                 continue;
                             }
 
@@ -505,10 +509,8 @@ impl Connection {
         }
     }
 
-    /// Mark the connection as ended and wake up everybody who waits for the adapter. Only the first
-    /// fault counts.
-    pub(super) async fn end(&self, fault: ConnectionFault) {
-        let fault = self.fault.get_or_init(|| fault);
+    /// Abort all in-flight reverse-request tasks (`startDebugging`).
+    pub(super) fn abort_reverse_tasks(&self) {
         let active_reverse = std::mem::take(
             &mut *self
                 .reverse_tasks
@@ -518,6 +520,35 @@ impl Connection {
         for task in active_reverse {
             task.abort();
         }
+    }
+
+    /// Synchronously mark the connection closed and abort every in-flight reverse-request task
+    /// when [`super::DapClient`] is dropped without calling `disconnect_and_kill()`.
+    pub(super) fn abort_on_drop(&self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "fault may already have been set if the connection ended before Drop"
+        )]
+        let _ = self.fault.set(ConnectionFault::Closed(
+            "the debug client was dropped".to_owned(),
+        ));
+        *self
+            .start_debugging_handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.abort_reverse_tasks();
+        self.changed.notify_waiters();
+    }
+
+    /// Mark the connection as ended and wake up everybody who waits for the adapter. Only the first
+    /// fault counts.
+    pub(super) async fn end(&self, fault: ConnectionFault) {
+        let fault = self.fault.get_or_init(|| fault);
+        *self
+            .start_debugging_handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.abort_reverse_tasks();
         let unanswered = std::mem::take(&mut *self.lock_pending());
         for sender in unanswered.into_values() {
             answer_request(sender, Err(fault.to_error()));

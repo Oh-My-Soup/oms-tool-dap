@@ -294,7 +294,6 @@ async fn confined_and_unconfined_principals_stay_isolated_within_same_session() 
             .expect("confined stdio principal cached");
         assert!(entry.confined_stdio.is_some());
         assert!(entry.confined_tcp.is_none());
-        assert!(entry.confined_unix_socket.is_none());
         assert!(entry.unconfined.is_none());
     }
 
@@ -343,7 +342,7 @@ async fn confined_and_unconfined_principals_stay_isolated_within_same_session() 
     assert_ne!(confined_tcp.auth_domain, confined_after.auth_domain);
     assert_ne!(confined_tcp.auth_domain, unconfined.auth_domain);
 
-    let confined_uds = full_tool
+    let confined_uds_err = full_tool
         .adapter_principal_for_session(
             session,
             &launch_cls,
@@ -351,11 +350,15 @@ async fn confined_and_unconfined_principals_stay_isolated_within_same_session() 
             &DapTransport::unix_socket_spawn(None),
         )
         .await
-        .expect("confined UDS principal must succeed");
-    assert!(confined_uds.granted_caps.flags.network_connect);
-    assert!(confined_uds.granted_caps.flags.fs_write);
-    assert_ne!(confined_uds.auth_domain, confined_tcp.auth_domain);
-    assert_ne!(confined_uds.auth_domain, unconfined.auth_domain);
+        .expect_err("confined UDS principal must fail closed");
+    assert!(
+        matches!(
+            &confined_uds_err,
+            DapError::CapabilityDenied { reason, .. }
+                if reason.contains("Unix domain socket DAP transport cannot run under OsConfined mode")
+        ),
+        "{confined_uds_err:?}"
+    );
 }
 
 #[test]
@@ -543,8 +546,13 @@ async fn connect_only_transports_fail_closed_in_confined_mode() {
     let cap_err = tcp_tool
         .invocation_capabilities(&launch)
         .expect_err("connect_only TCP under OsConfined must fail invocation_capabilities");
+    let expected_reason = if cfg!(windows) {
+        "Windows cannot run a debug adapter in a sandbox"
+    } else {
+        "connect_only socket transport"
+    };
     assert!(
-        matches!(cap_err, SdkError::CapabilityDenied(_)),
+        matches!(&cap_err, SdkError::CapabilityDenied(reason) if reason.contains(expected_reason)),
         "{cap_err:?}"
     );
 
@@ -556,7 +564,7 @@ async fn connect_only_transports_fail_closed_in_confined_mode() {
         .await
         .expect_err("connect_only TCP under OsConfined must fail execute");
     assert!(
-        matches!(exec_err, SdkError::CapabilityDenied(_)),
+        matches!(&exec_err, SdkError::CapabilityDenied(reason) if reason.contains(expected_reason)),
         "{exec_err:?}"
     );
     assert!(tcp_tool.authority.lock().await.principals.is_empty());
@@ -576,7 +584,10 @@ async fn connect_only_transports_fail_closed_in_confined_mode() {
             .invocation_capabilities(&uds_launch)
             .expect_err("connect_only UDS under OsConfined must fail invocation_capabilities");
         assert!(
-            matches!(uds_cap_err, SdkError::CapabilityDenied(_)),
+            matches!(
+                &uds_cap_err,
+                SdkError::CapabilityDenied(reason) if reason.contains("connect_only socket transport")
+            ),
             "{uds_cap_err:?}"
         );
         let uds_exec_err = uds_tool
@@ -591,7 +602,10 @@ async fn connect_only_transports_fail_closed_in_confined_mode() {
             .await
             .expect_err("connect_only UDS under OsConfined must fail execute");
         assert!(
-            matches!(uds_exec_err, SdkError::CapabilityDenied(_)),
+            matches!(
+                &uds_exec_err,
+                SdkError::CapabilityDenied(reason) if reason.contains("connect_only socket transport")
+            ),
             "{uds_exec_err:?}"
         );
         assert!(uds_tool.authority.lock().await.principals.is_empty());
@@ -640,7 +654,7 @@ async fn confined_socket_transports_enforce_network_and_write_authority_grants()
     )));
 
     let launch_tcp = json!({ "action": "launch", "adapter": "tcp-sandbox", "program": "app" });
-    // Denied by authority_layers lacking `network_connect`.
+    // Denied by authority_layers lacking `network_connect` (or Windows sandbox denial on Windows).
     let err = tcp_tool
         .execute(
             test_invocation(
@@ -652,10 +666,18 @@ async fn confined_socket_transports_enforce_network_and_write_authority_grants()
         )
         .await
         .expect_err("confined TCP must deny when authority_layers lack network_connect");
-    assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err:?}");
+    let expected_layer_reason = if cfg!(windows) {
+        "Windows cannot run a debug adapter in a sandbox"
+    } else {
+        "NetworkConnect"
+    };
+    assert!(
+        matches!(&err, SdkError::CapabilityDenied(reason) if reason.contains(expected_layer_reason)),
+        "{err:?}"
+    );
     assert!(tcp_tool.authority.lock().await.principals.is_empty());
 
-    // Denied by invocation grants lacking `allow_network: true`.
+    // Denied by invocation grants lacking `allow_network: true` (or Windows sandbox denial on Windows).
     let grants_tcp_tool = DapTool::new(
         DapToolConfig::new(tmp.path())
             .with_adapter(dummy_adapter("tcp-sandbox", DapExecutionMode::OsConfined))
@@ -673,24 +695,247 @@ async fn confined_socket_transports_enforce_network_and_write_authority_grants()
         )
         .await
         .expect_err("confined TCP must deny when invocation grants lack allow_network");
-    assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err:?}");
+    let expected_grant_reason = if cfg!(windows) {
+        "Windows cannot run a debug adapter in a sandbox"
+    } else {
+        "allow_network=true"
+    };
+    assert!(
+        matches!(&err, SdkError::CapabilityDenied(reason) if reason.contains(expected_grant_reason)),
+        "{err:?}"
+    );
     assert!(grants_tcp_tool.authority.lock().await.principals.is_empty());
 
-    // Confined UDS requires BOTH `network_connect` and `fs_write`.
+    // Confined UDS fails closed at descriptor, invocation_capabilities, and execute without
+    // advertising FsWrite or network grants.
     let uds_tool = DapTool::new(
         DapToolConfig::new(tmp.path())
             .with_adapter(dummy_adapter("uds-sandbox", DapExecutionMode::OsConfined))
             .with_adapter_transport("uds-sandbox", DapTransport::unix_socket_spawn(None))
             .with_require_invocation_grants(true),
     );
+    let uds_desc_caps = uds_tool.descriptor().required_capabilities;
+    assert!(
+        !uds_desc_caps
+            .iter()
+            .any(|cap| matches!(cap, CapabilitySpec::FsWrite { .. })),
+        "confined UDS descriptor must not advertise FsWrite: {uds_desc_caps:?}"
+    );
+    assert!(
+        !uds_desc_caps.iter().any(|cap| matches!(
+            cap,
+            CapabilitySpec::ProcessSpawn {
+                allow_network: true,
+                ..
+            }
+        )),
+        "confined UDS descriptor must not advertise allow_network: {uds_desc_caps:?}"
+    );
+
     let launch_uds = json!({ "action": "launch", "adapter": "uds-sandbox", "program": "app" });
+    let expected_uds_reason = if cfg!(windows) {
+        "Windows cannot run a debug adapter in a sandbox"
+    } else {
+        "Unix domain socket DAP transport cannot run under OsConfined mode"
+    };
+    let cap_err = uds_tool
+        .invocation_capabilities(&launch_uds)
+        .expect_err("confined UDS must fail closed in invocation_capabilities");
+    assert!(
+        matches!(&cap_err, SdkError::CapabilityDenied(reason) if reason.contains(expected_uds_reason)),
+        "{cap_err:?}"
+    );
     let err = uds_tool
         .execute(
             test_invocation(session, launch_uds, vec![net_spawn, ws_read]),
             test_ctx(),
         )
         .await
-        .expect_err("confined UDS must deny when invocation grants lack FsWrite");
-    assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err:?}");
+        .expect_err("confined UDS must fail closed in execute");
+    assert!(
+        matches!(&err, SdkError::CapabilityDenied(reason) if reason.contains(expected_uds_reason)),
+        "{err:?}"
+    );
     assert!(uds_tool.authority.lock().await.principals.is_empty());
+}
+
+#[test]
+fn confined_socket_spec_and_kernel_checks_enforce_network_and_strict_write_scope() {
+    let scope = ResourceScope::Single(23);
+    let net_spawn = CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![static_handle(DAP_ADAPTER_PROGRAM_HANDLE)],
+        allow_network: true,
+    };
+    let no_net_spawn = CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![static_handle(DAP_ADAPTER_PROGRAM_HANDLE)],
+        allow_network: false,
+    };
+    let debug_ctrl_net_spawn = CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![static_handle(DEBUG_CONTROL_HANDLE)],
+        allow_network: true,
+    };
+
+    // Kernel checks fail closed with specific reasons on every OS (including Windows).
+    let no_net_err = authorize_confined_socket_with_kernel(
+        DebugAction::Launch,
+        true,
+        false,
+        &layers_with(cap_set(scope, false, false, false)),
+        scope,
+    )
+    .expect_err("missing network_connect must fail");
+    assert!(
+        matches!(&no_net_err, DapError::CapabilityDenied { reason, .. } if reason.contains("NetworkConnect")),
+        "{no_net_err:?}"
+    );
+    let no_write_err = authorize_confined_socket_with_kernel(
+        DebugAction::Launch,
+        true,
+        true,
+        &layers_with(cap_set(scope, false, true, false)),
+        scope,
+    )
+    .expect_err("missing fs_write must fail");
+    assert!(
+        matches!(&no_write_err, DapError::CapabilityDenied { reason, .. } if reason.contains("FsWrite")),
+        "{no_write_err:?}"
+    );
+
+    // Spec checks enforce `allow_network: true` on `dap-adapter` handle.
+    for bad_spawn in [no_net_spawn, debug_ctrl_net_spawn] {
+        let err =
+            authorize_confined_socket_from_specs(DebugAction::Launch, true, false, &[bad_spawn])
+                .expect_err("missing network-enabled dap-adapter ProcessSpawn must fail");
+        assert!(
+            matches!(&err, DapError::CapabilityDenied { reason, .. } if reason.contains("allow_network=true")),
+            "{err:?}"
+        );
+    }
+
+    // Spec checks reject unrelated FsWrite roots, restricted subpaths, and capped byte budgets.
+    let invalid_writes = [
+        CapabilitySpec::FsWrite {
+            root_handle: static_handle("unrelated-root"),
+            subpath: None,
+            max_write_bytes: None,
+        },
+        CapabilitySpec::FsWrite {
+            root_handle: static_handle(WORKSPACE_ROOT_HANDLE),
+            subpath: Some(RelativeResourcePath::parse("subdir").expect("subpath")),
+            max_write_bytes: None,
+        },
+        CapabilitySpec::FsWrite {
+            root_handle: static_handle(WORKSPACE_ROOT_HANDLE),
+            subpath: None,
+            max_write_bytes: Some(0),
+        },
+        CapabilitySpec::FsWrite {
+            root_handle: static_handle(WORKSPACE_ROOT_HANDLE),
+            subpath: None,
+            max_write_bytes: Some(1024),
+        },
+    ];
+    for bad_write in invalid_writes {
+        let err = authorize_confined_socket_from_specs(
+            DebugAction::Launch,
+            true,
+            true,
+            &[net_spawn.clone(), bad_write],
+        )
+        .expect_err("insufficient FsWrite grant must be rejected");
+        assert!(
+            matches!(&err, DapError::CapabilityDenied { reason, .. } if reason.contains("FsWrite")),
+            "{err:?}"
+        );
+    }
+
+    // Unrestricted workspace-root or host-filesystem FsWrite passes.
+    for valid_root in [WORKSPACE_ROOT_HANDLE, HOST_FILESYSTEM_HANDLE] {
+        authorize_confined_socket_from_specs(
+            DebugAction::Launch,
+            true,
+            true,
+            &[
+                net_spawn.clone(),
+                CapabilitySpec::FsWrite {
+                    root_handle: static_handle(valid_root),
+                    subpath: None,
+                    max_write_bytes: None,
+                },
+            ],
+        )
+        .expect("unrestricted FsWrite on authorized root must pass");
+    }
+}
+
+#[test]
+fn build_dap_output_and_custom_response_sanitize_escape_sequences_in_object_keys() {
+    use super::render::{build_dap_output, format_custom_response};
+
+    let cls = classify_debug_action(DebugAction::CustomRequest, None);
+    let raw_body = json!({
+        "\u{1b}[31mtopKey\u{1b}[0m": "\u{1b}[32mtopVal\u{1b}[0m",
+        "nested": {
+            "\u{1b}]0;title-inject\u{7}innerKey": [
+                { "\u{1b}[1marrayObjKey\u{1b}[0m": "\u{1b}[33marrayVal\u{1b}[0m" }
+            ]
+        }
+    });
+
+    let rendered = format_custom_response("echoCustom", &raw_body);
+    assert!(
+        !rendered.contains('\u{1b}'),
+        "rendered leaked ESC: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("\\u001b"),
+        "rendered leaked escaped ESC: {rendered:?}"
+    );
+    assert!(rendered.contains("topKey"));
+    assert!(rendered.contains("innerKey"));
+    assert!(rendered.contains("arrayObjKey"));
+
+    let out = build_dap_output(&rendered, &cls, json!({ "customBody": raw_body }));
+    let custom = &out.details_json["customBody"];
+    assert_eq!(custom["topKey"], "topVal");
+    assert_eq!(custom["nested"]["innerKey"][0]["arrayObjKey"], "arrayVal");
+    let serialized = serde_json::to_string(&out.details_json).expect("serialize details_json");
+    assert!(
+        !serialized.contains("\\u001b") && !serialized.contains('\u{1b}'),
+        "details_json must contain zero escape sequences in keys or values: {serialized}"
+    );
+}
+
+#[test]
+fn confinement_policy_validation_rejects_network_with_unix_sockets_enabled() {
+    use oms_confinement::ConfinementPolicy;
+
+    let scope = ResourceScope::Single(29);
+    let caps = cap_set(scope, false, true, true);
+    let domain = AuthorizationDomain::new("dap-unix-sock-policy").expect("domain");
+    let principal = DapAdapterPrincipal::attenuate(
+        "tcp-adapter",
+        SessionId::new(309),
+        domain.clone(),
+        caps,
+        caps,
+    )
+    .expect("attenuate");
+
+    // Default `ConfinementPolicy::new` leaves `allow_unix_sockets == true`; enabling network
+    // without disabling Unix sockets must fail closed.
+    let unsafe_policy =
+        ConfinementPolicy::new("/usr/bin/true", domain.as_str()).with_allow_network(true);
+    let err = principal
+        .validate_confinement_policy(&unsafe_policy)
+        .expect_err("network policy with allow_unix_sockets=true must fail closed");
+    assert!(
+        matches!(&err, DapError::InvalidPolicy { reason, .. } if reason.contains("allow_unix_sockets")),
+        "{err:?}"
+    );
+
+    let safe_policy = unsafe_policy.with_allow_unix_sockets(false);
+    principal
+        .validate_confinement_policy(&safe_policy)
+        .expect("network policy with allow_unix_sockets=false must pass");
 }
