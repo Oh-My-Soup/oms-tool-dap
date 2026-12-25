@@ -75,7 +75,13 @@ pub enum DebugAction {
     Attach,
     SetBreakpoint,
     RemoveBreakpoint,
+    SetFunctionBreakpoint,
+    RemoveFunctionBreakpoint,
     SetInstructionBreakpoint,
+    RemoveInstructionBreakpoint,
+    DataBreakpointInfo,
+    SetDataBreakpoint,
+    RemoveDataBreakpoint,
     Continue,
     StepOver,
     StepIn,
@@ -105,7 +111,13 @@ impl DebugAction {
             Self::Attach => "attach",
             Self::SetBreakpoint => "set_breakpoint",
             Self::RemoveBreakpoint => "remove_breakpoint",
+            Self::SetFunctionBreakpoint => "set_function_breakpoint",
+            Self::RemoveFunctionBreakpoint => "remove_function_breakpoint",
             Self::SetInstructionBreakpoint => "set_instruction_breakpoint",
+            Self::RemoveInstructionBreakpoint => "remove_instruction_breakpoint",
+            Self::DataBreakpointInfo => "data_breakpoint_info",
+            Self::SetDataBreakpoint => "set_data_breakpoint",
+            Self::RemoveDataBreakpoint => "remove_data_breakpoint",
             Self::Continue => "continue",
             Self::StepOver => "step_over",
             Self::StepIn => "step_in",
@@ -132,7 +144,10 @@ impl DebugAction {
         matches!(
             self,
             Self::SetBreakpoint
+                | Self::SetFunctionBreakpoint
                 | Self::SetInstructionBreakpoint
+                | Self::DataBreakpointInfo
+                | Self::SetDataBreakpoint
                 | Self::Continue
                 | Self::StepOver
                 | Self::StepIn
@@ -301,7 +316,13 @@ pub fn classify_debug_action(
         DebugAction::Launch
         | DebugAction::SetBreakpoint
         | DebugAction::RemoveBreakpoint
+        | DebugAction::SetFunctionBreakpoint
+        | DebugAction::RemoveFunctionBreakpoint
         | DebugAction::SetInstructionBreakpoint
+        | DebugAction::RemoveInstructionBreakpoint
+        | DebugAction::DataBreakpointInfo
+        | DebugAction::SetDataBreakpoint
+        | DebugAction::RemoveDataBreakpoint
         | DebugAction::Continue
         | DebugAction::StepOver
         | DebugAction::StepIn

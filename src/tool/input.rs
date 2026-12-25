@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::{
     policy::{DebugAction, DebugActionClassification, classify_debug_action},
-    types::DapEvaluateContext,
+    types::{DapDataBreakpointAccessType, DapEvaluateContext},
 };
 
 #[derive(Debug, Deserialize)]
@@ -30,11 +30,19 @@ pub(super) struct DapToolInput {
     #[serde(default)]
     pub(super) line: Option<u32>,
     #[serde(default)]
+    pub(super) function: Option<String>,
+    #[serde(default)]
+    pub(super) name: Option<String>,
+    #[serde(default)]
     pub(super) condition: Option<String>,
     #[serde(default)]
     pub(super) hit_condition: Option<String>,
     #[serde(default)]
     pub(super) instruction_reference: Option<String>,
+    #[serde(default)]
+    pub(super) data_id: Option<String>,
+    #[serde(default)]
+    pub(super) access_type: Option<DapDataBreakpointAccessType>,
     #[serde(default)]
     pub(super) offset: Option<i64>,
     #[serde(default)]
@@ -49,6 +57,8 @@ pub(super) struct DapToolInput {
     pub(super) count: Option<u32>,
     #[serde(default)]
     pub(super) data: Option<String>,
+    #[serde(default)]
+    pub(super) allow_partial: Option<bool>,
     #[serde(default)]
     pub(super) expression: Option<String>,
     #[serde(default)]

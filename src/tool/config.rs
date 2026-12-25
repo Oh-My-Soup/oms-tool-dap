@@ -1,6 +1,7 @@
 //! Configuration of the debug tool and its adapters.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -8,8 +9,14 @@ use std::{
 use oms_kernel::{AuthorityLayers, CapabilitySet, ResourceScope};
 
 use crate::{
-    client::DEFAULT_DAP_REQUEST_TIMEOUT, framing::DEFAULT_MAX_FRAME_BYTES,
-    session::DapExecutionMode, types::DEFAULT_MAX_OUTPUT_BYTES,
+    client::DEFAULT_DAP_REQUEST_TIMEOUT,
+    framing::DEFAULT_MAX_FRAME_BYTES,
+    registry::DapAdapterRegistry,
+    session::DapExecutionMode,
+    types::{
+        DEFAULT_MAX_CHILD_SESSION_DEPTH, DEFAULT_MAX_CHILD_SESSIONS_PER_TREE,
+        DEFAULT_MAX_OUTPUT_BYTES, DapTransport,
+    },
 };
 
 /// A debug adapter that `launch` and `attach` can choose.
@@ -38,6 +45,9 @@ impl DebugAdapter {
             "ts" | "mts" | "cts" => "typescript",
             "rb" => "ruby",
             "cs" => "csharp",
+            "fs" => "fsharp",
+            "rs" => "rust",
+            "pl" | "pm" => "perl",
             "sh" | "bash" => "shellscript",
             other => other,
         };
@@ -60,12 +70,22 @@ pub struct DapToolConfig {
     pub adapters: Vec<DebugAdapter>,
     /// Default logical adapter name reported in session summaries.
     pub default_adapter_name: String,
+    /// Default DAP wire transport (`Stdio` unless overridden).
+    pub default_transport: DapTransport,
+    /// Optional per-adapter transport overrides keyed by lowercased adapter name.
+    pub adapter_transports: BTreeMap<String, DapTransport>,
+    /// Built-in and custom adapter metadata registry for language/root-marker auto-discovery.
+    pub adapter_registry: DapAdapterRegistry,
     /// Per-request DAP command timeout.
     pub request_timeout: Duration,
     /// Maximum DAP `Content-Length` frame bytes (checked pre-allocation).
     pub max_frame_bytes: usize,
     /// Bounded output ring buffer bytes per session.
     pub max_output_bytes: usize,
+    /// Maximum `startDebugging` child-session nesting depth (`CS-37`).
+    pub max_child_session_depth: usize,
+    /// Maximum total `startDebugging` descendant sessions per root tree (`CS-37`).
+    pub max_child_sessions_per_tree: usize,
     /// Subprocess execution mode (`OsConfined` by default).
     pub execution_mode: DapExecutionMode,
     /// Whether `launch.program` may resolve to a package directory (e.g. Go `dlv`).
@@ -89,9 +109,14 @@ impl DapToolConfig {
             adapter_args: Vec::new(),
             adapters: Vec::new(),
             default_adapter_name: "dap-adapter".to_owned(),
+            default_transport: DapTransport::Stdio,
+            adapter_transports: BTreeMap::new(),
+            adapter_registry: DapAdapterRegistry::builtin(),
             request_timeout: DEFAULT_DAP_REQUEST_TIMEOUT,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            max_child_session_depth: DEFAULT_MAX_CHILD_SESSION_DEPTH,
+            max_child_sessions_per_tree: DEFAULT_MAX_CHILD_SESSIONS_PER_TREE,
             execution_mode: DapExecutionMode::default(),
             accepts_directory_program: false,
             workspace_scope: ResourceScope::Single(1),
@@ -122,6 +147,49 @@ impl DapToolConfig {
     pub fn with_adapter(mut self, adapter: DebugAdapter) -> Self {
         self.adapters.push(adapter);
         self
+    }
+
+    /// Override the default wire transport used when launching or attaching adapters.
+    pub fn with_default_transport(mut self, transport: DapTransport) -> Self {
+        self.default_transport = transport;
+        self
+    }
+
+    /// Configure an explicit [`DapTransport`] for a specific adapter name.
+    pub fn with_adapter_transport(
+        mut self,
+        adapter_name: impl Into<String>,
+        transport: DapTransport,
+    ) -> Self {
+        self.adapter_transports
+            .insert(adapter_name.into().to_ascii_lowercase(), transport);
+        self
+    }
+
+    /// Override the [`DapAdapterRegistry`] used for language and root-marker auto-discovery.
+    pub fn with_adapter_registry(mut self, registry: DapAdapterRegistry) -> Self {
+        self.adapter_registry = registry;
+        self
+    }
+
+    /// Override maximum `startDebugging` child-session depth and total descendant count (`CS-37`).
+    pub fn with_child_session_limits(
+        mut self,
+        max_depth: usize,
+        max_children_per_tree: usize,
+    ) -> Self {
+        self.max_child_session_depth = max_depth;
+        self.max_child_sessions_per_tree = max_children_per_tree;
+        self
+    }
+
+    /// Resolve the configured [`DapTransport`] for `adapter_name`, falling back to
+    /// `default_transport`.
+    pub fn transport_for_adapter(&self, adapter_name: &str) -> DapTransport {
+        self.adapter_transports
+            .get(&adapter_name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_else(|| self.default_transport.clone())
     }
 
     /// Override per-request DAP command timeout.

@@ -6,7 +6,11 @@ use serde_json::{Value, json};
 
 use crate::{
     policy::DebugActionClassification,
-    types::{DapContinueOutcome, DapSessionStatus, DapSessionSummary},
+    types::{
+        DapContinueOutcome, DapDataBreakpointInfoResponse, DapDataBreakpointRecord,
+        DapDisassembledInstruction, DapFunctionBreakpointRecord, DapInstructionBreakpointRecord,
+        DapSessionStatus, DapSessionSummary,
+    },
 };
 
 pub(super) fn format_summary_lines(summary: &DapSessionSummary) -> Vec<String> {
@@ -18,6 +22,15 @@ pub(super) fn format_summary_lines(summary: &DapSessionSummary) -> Vec<String> {
     )];
     if let Some(ref prog) = summary.program {
         lines.push(format!("Program: {prog}"));
+    }
+    if let Some(ref parent) = summary.parent_session_id {
+        lines.push(format!("Parent session: {parent}"));
+    }
+    if !summary.child_session_ids.is_empty() {
+        lines.push(format!(
+            "Child sessions: {}",
+            summary.child_session_ids.join(", ")
+        ));
     }
     if let Some(ref reason) = summary.stop_reason {
         lines.push(format!(
@@ -49,6 +62,191 @@ pub(super) fn format_continue_outcome(outcome: &DapContinueOutcome, verb: &str) 
         ));
     }
     lines.join("\n")
+}
+
+pub(super) fn format_function_breakpoints(breakpoints: &[DapFunctionBreakpointRecord]) -> String {
+    let mut lines = vec!["Function breakpoints:".to_owned()];
+    if breakpoints.is_empty() {
+        lines.push("(none)".to_owned());
+        return lines.join("\n");
+    }
+    for bp in breakpoints {
+        let mut line = format!(
+            "- {}: {}",
+            bp.name,
+            if bp.verified { "verified" } else { "pending" }
+        );
+        if let Some(ref cond) = bp.condition {
+            line.push_str(" if ");
+            line.push_str(cond);
+        }
+        if let Some(ref hit) = bp.hit_condition {
+            line.push_str(" after ");
+            line.push_str(hit);
+        }
+        if let Some(ref msg) = bp.message {
+            line.push_str(" (");
+            line.push_str(msg);
+            line.push(')');
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+pub(super) fn format_instruction_breakpoints(
+    breakpoints: &[DapInstructionBreakpointRecord],
+) -> String {
+    let mut lines = vec!["Instruction breakpoints:".to_owned()];
+    if breakpoints.is_empty() {
+        lines.push("(none)".to_owned());
+        return lines.join("\n");
+    }
+    for bp in breakpoints {
+        let location = match bp.offset {
+            Some(off) if off >= 0 => format!("{}+{off}", bp.instruction_reference),
+            Some(off) => format!("{}{off}", bp.instruction_reference),
+            None => bp.instruction_reference.clone(),
+        };
+        let mut line = format!(
+            "- {location}: {}",
+            if bp.verified { "verified" } else { "pending" }
+        );
+        if let Some(ref cond) = bp.condition {
+            line.push_str(" if ");
+            line.push_str(cond);
+        }
+        if let Some(ref hit) = bp.hit_condition {
+            line.push_str(" after ");
+            line.push_str(hit);
+        }
+        if let Some(ref msg) = bp.message {
+            line.push_str(" (");
+            line.push_str(msg);
+            line.push(')');
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+pub(super) fn format_data_breakpoint_info(info: &DapDataBreakpointInfoResponse) -> String {
+    let mut lines = vec![
+        format!("Data breakpoint info: {}", info.description),
+        format!(
+            "Data ID: {}",
+            info.data_id.as_deref().unwrap_or("(not available)")
+        ),
+    ];
+    if !info.access_types.is_empty() {
+        let types: Vec<&str> = info
+            .access_types
+            .iter()
+            .map(|entry| entry.as_str())
+            .collect();
+        lines.push(format!("Access types: {}", types.join(", ")));
+    }
+    if let Some(can_persist) = info.can_persist {
+        lines.push(format!(
+            "Persistent: {}",
+            if can_persist { "yes" } else { "no" }
+        ));
+    }
+    lines.join("\n")
+}
+
+pub(super) fn format_data_breakpoints(breakpoints: &[DapDataBreakpointRecord]) -> String {
+    let mut lines = vec!["Data breakpoints:".to_owned()];
+    if breakpoints.is_empty() {
+        lines.push("(none)".to_owned());
+        return lines.join("\n");
+    }
+    for bp in breakpoints {
+        let mut line = format!(
+            "- {}: {}",
+            bp.data_id,
+            if bp.verified { "verified" } else { "pending" }
+        );
+        if let Some(access) = bp.access_type {
+            line.push_str(" (");
+            line.push_str(access.as_str());
+            line.push(')');
+        }
+        if let Some(ref cond) = bp.condition {
+            line.push_str(" if ");
+            line.push_str(cond);
+        }
+        if let Some(ref hit) = bp.hit_condition {
+            line.push_str(" after ");
+            line.push_str(hit);
+        }
+        if let Some(ref msg) = bp.message {
+            line.push_str(" (");
+            line.push_str(msg);
+            line.push(')');
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+pub(super) fn format_disassembly(instructions: &[DapDisassembledInstruction]) -> String {
+    let mut lines = vec!["Disassembly:".to_owned()];
+    if instructions.is_empty() {
+        lines.push("(empty)".to_owned());
+        return lines.join("\n");
+    }
+    let addr_width = instructions
+        .iter()
+        .map(|ins| ins.address.len())
+        .max()
+        .unwrap_or(0);
+    let bytes_width = instructions
+        .iter()
+        .map(|ins| ins.instruction_bytes.as_deref().map_or(0, str::len))
+        .max()
+        .unwrap_or(0)
+        .max(2);
+
+    for ins in instructions {
+        let mut parts = vec![
+            format!("{:<width$}", ins.address, width = addr_width),
+            format!(
+                "{:<width$}",
+                ins.instruction_bytes.as_deref().unwrap_or(""),
+                width = bytes_width
+            ),
+            ins.instruction.clone(),
+        ];
+        if let Some(ref sym) = ins.symbol {
+            parts.push(format!("<{sym}>"));
+        }
+        if let Some(ref loc) = ins.location {
+            let base = loc
+                .path
+                .as_deref()
+                .or(loc.name.as_deref())
+                .unwrap_or("<unknown>");
+            let label = match (ins.line, ins.column) {
+                (Some(line), Some(col)) => format!("[{base}:{line}:{col}]"),
+                (Some(line), None) => format!("[{base}:{line}]"),
+                (None, _) => format!("[{base}]"),
+            };
+            parts.push(label);
+        }
+        let joined = parts
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ");
+        lines.push(joined.trim_end().to_owned());
+    }
+    lines.join("\n")
+}
+
+pub(super) fn format_custom_response(command: &str, body: &Value) -> String {
+    let serialized = serde_json::to_string_pretty(body).unwrap_or_else(|_| "null".to_owned());
+    format!("{command} response:\n{serialized}")
 }
 
 /// Remove terminal control sequences from every string in `value`.

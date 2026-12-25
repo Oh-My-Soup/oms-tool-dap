@@ -2,7 +2,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use base64::Engine as _;
 use oms_contracts::{SessionId, ToolOutput};
 use oms_sdk::SdkError;
 use serde_json::json;
@@ -10,13 +9,17 @@ use serde_json::json;
 use super::{
     DapToolConfig, DebugAdapter,
     input::DapToolInput,
-    render::{build_dap_output, format_continue_outcome, format_summary_lines},
+    render::{
+        build_dap_output, format_continue_outcome, format_custom_response,
+        format_data_breakpoint_info, format_data_breakpoints, format_disassembly,
+        format_function_breakpoints, format_instruction_breakpoints, format_summary_lines,
+    },
 };
 use crate::{
     error::DapError,
     policy::{DapAdapterPrincipal, DebugAction, DebugActionClassification},
     session::{AdapterRuntime, DapAttachRequest, DapLaunchRequest, DapSessionManager},
-    types::{DapEvaluateContext, DapSessionStatus},
+    types::{DapEvaluateContext, DapSessionStatus, format_memory_hex_ascii},
 };
 
 /// Pre-resolved and authorized adapter + principal pair for `launch` and `attach`.
@@ -50,9 +53,15 @@ impl DapToolConfig {
                     Some(target) => (target.adapter, Some(target.principal)),
                     None => (self.adapter_to_start(&input)?, None),
                 };
+                let transport = self.transport_for_adapter(&adapter.name);
+                let accepts_dir = self.accepts_directory_program
+                    || self
+                        .adapter_registry
+                        .get(&adapter.name)
+                        .is_some_and(|spec| spec.accepts_directory_program);
 
                 let snapshot = mgr
-                    .launch(
+                    .launch_with_transport(
                         caller,
                         DapLaunchRequest {
                             dap_session_id: input.session_id.clone(),
@@ -63,13 +72,14 @@ impl DapToolConfig {
                             program_args: input.args.unwrap_or_default(),
                             cwd: input.cwd,
                             stop_on_entry: input.stop_on_entry.unwrap_or(false),
-                            accepts_directory_program: self.accepts_directory_program,
+                            accepts_directory_program: accepts_dir,
                             principal: principal_opt,
                             runtime: Some(AdapterRuntime {
                                 execution_mode: adapter.execution_mode,
                                 env: adapter.env,
                             }),
                         },
+                        transport,
                     )
                     .await?;
 
@@ -86,9 +96,10 @@ impl DapToolConfig {
                     Some(target) => (target.adapter, Some(target.principal)),
                     None => (self.adapter_to_start(&input)?, None),
                 };
+                let transport = self.transport_for_adapter(&adapter.name);
 
                 let snapshot = mgr
-                    .attach(
+                    .attach_with_transport(
                         caller,
                         DapAttachRequest {
                             dap_session_id: input.session_id.clone(),
@@ -105,6 +116,7 @@ impl DapToolConfig {
                                 env: adapter.env,
                             }),
                         },
+                        transport,
                     )
                     .await?;
 
@@ -117,14 +129,34 @@ impl DapToolConfig {
             }
 
             DebugAction::SetBreakpoint => {
+                if let Some(function_name) = input.function {
+                    let (snapshot, breakpoints) = mgr
+                        .set_function_breakpoint(
+                            caller,
+                            dap_sid,
+                            function_name,
+                            input.condition,
+                            input.hit_condition,
+                        )
+                        .await?;
+                    let text = format_function_breakpoints(&breakpoints);
+                    return Ok(build_dap_output(
+                        &text,
+                        &classification,
+                        json!({
+                            "snapshot": snapshot,
+                            "functionBreakpoints": breakpoints,
+                        }),
+                    ));
+                }
                 let file = input.file.as_deref().ok_or_else(|| {
                     DapError::InvalidArgument(
-                        "`set_breakpoint` requires `file` and `line`".to_owned(),
+                        "`set_breakpoint` requires `file` + `line`, or `function`".to_owned(),
                     )
                 })?;
                 let line = input.line.ok_or_else(|| {
                     DapError::InvalidArgument(
-                        "`set_breakpoint` requires `file` and `line`".to_owned(),
+                        "`set_breakpoint` requires `file` + `line`, or `function`".to_owned(),
                     )
                 })?;
                 let (snapshot, source_path, breakpoints) = mgr
@@ -158,14 +190,28 @@ impl DapToolConfig {
             }
 
             DebugAction::RemoveBreakpoint => {
+                if let Some(function_name) = input.function {
+                    let (snapshot, breakpoints) = mgr
+                        .remove_function_breakpoint(caller, dap_sid, &function_name)
+                        .await?;
+                    let text = format_function_breakpoints(&breakpoints);
+                    return Ok(build_dap_output(
+                        &text,
+                        &classification,
+                        json!({
+                            "snapshot": snapshot,
+                            "functionBreakpoints": breakpoints,
+                        }),
+                    ));
+                }
                 let file = input.file.as_deref().ok_or_else(|| {
                     DapError::InvalidArgument(
-                        "`remove_breakpoint` requires `file` and `line`".to_owned(),
+                        "`remove_breakpoint` requires `file` + `line`, or `function`".to_owned(),
                     )
                 })?;
                 let line = input.line.ok_or_else(|| {
                     DapError::InvalidArgument(
-                        "`remove_breakpoint` requires `file` and `line`".to_owned(),
+                        "`remove_breakpoint` requires `file` + `line`, or `function`".to_owned(),
                     )
                 })?;
                 let (snapshot, source_path, breakpoints) =
@@ -181,6 +227,52 @@ impl DapToolConfig {
                     json!({
                         "snapshot": snapshot,
                         "breakpoints": breakpoints,
+                    }),
+                ))
+            }
+
+            DebugAction::SetFunctionBreakpoint => {
+                let function_name = input.function.or(input.name).ok_or_else(|| {
+                    DapError::InvalidArgument(
+                        "`set_function_breakpoint` requires `function`".to_owned(),
+                    )
+                })?;
+                let (snapshot, breakpoints) = mgr
+                    .set_function_breakpoint(
+                        caller,
+                        dap_sid,
+                        function_name,
+                        input.condition,
+                        input.hit_condition,
+                    )
+                    .await?;
+                let text = format_function_breakpoints(&breakpoints);
+                Ok(build_dap_output(
+                    &text,
+                    &classification,
+                    json!({
+                        "snapshot": snapshot,
+                        "functionBreakpoints": breakpoints,
+                    }),
+                ))
+            }
+
+            DebugAction::RemoveFunctionBreakpoint => {
+                let function_name = input.function.or(input.name).ok_or_else(|| {
+                    DapError::InvalidArgument(
+                        "`remove_function_breakpoint` requires `function`".to_owned(),
+                    )
+                })?;
+                let (snapshot, breakpoints) = mgr
+                    .remove_function_breakpoint(caller, dap_sid, &function_name)
+                    .await?;
+                let text = format_function_breakpoints(&breakpoints);
+                Ok(build_dap_output(
+                    &text,
+                    &classification,
+                    json!({
+                        "snapshot": snapshot,
+                        "functionBreakpoints": breakpoints,
                     }),
                 ))
             }
@@ -201,13 +293,102 @@ impl DapToolConfig {
                         input.hit_condition,
                     )
                     .await?;
-                let text = format!("Set {} instruction breakpoint(s).", breakpoints.len());
+                let text = format_instruction_breakpoints(&breakpoints);
                 Ok(build_dap_output(
                     &text,
                     &classification,
                     json!({
                         "snapshot": snapshot,
                         "instructionBreakpoints": breakpoints,
+                    }),
+                ))
+            }
+
+            DebugAction::RemoveInstructionBreakpoint => {
+                let iref = input.instruction_reference.as_deref().ok_or_else(|| {
+                    DapError::InvalidArgument(
+                        "`remove_instruction_breakpoint` requires `instruction_reference`"
+                            .to_owned(),
+                    )
+                })?;
+                let (snapshot, breakpoints) = mgr
+                    .remove_instruction_breakpoint(caller, dap_sid, iref, input.offset)
+                    .await?;
+                let text = format_instruction_breakpoints(&breakpoints);
+                Ok(build_dap_output(
+                    &text,
+                    &classification,
+                    json!({
+                        "snapshot": snapshot,
+                        "instructionBreakpoints": breakpoints,
+                    }),
+                ))
+            }
+
+            DebugAction::DataBreakpointInfo => {
+                let name = input.name.as_deref().ok_or_else(|| {
+                    DapError::InvalidArgument("`data_breakpoint_info` requires `name`".to_owned())
+                })?;
+                let (snapshot, info) = mgr
+                    .data_breakpoint_info(
+                        caller,
+                        dap_sid,
+                        name,
+                        input.variable_ref.or(input.scope_id),
+                        input.frame_id,
+                    )
+                    .await?;
+                let text = format_data_breakpoint_info(&info);
+                Ok(build_dap_output(
+                    &text,
+                    &classification,
+                    json!({
+                        "snapshot": snapshot,
+                        "dataBreakpointInfo": info,
+                    }),
+                ))
+            }
+
+            DebugAction::SetDataBreakpoint => {
+                let data_id = input.data_id.ok_or_else(|| {
+                    DapError::InvalidArgument("`set_data_breakpoint` requires `data_id`".to_owned())
+                })?;
+                let (snapshot, breakpoints) = mgr
+                    .set_data_breakpoint(
+                        caller,
+                        dap_sid,
+                        data_id,
+                        input.access_type,
+                        input.condition,
+                        input.hit_condition,
+                    )
+                    .await?;
+                let text = format_data_breakpoints(&breakpoints);
+                Ok(build_dap_output(
+                    &text,
+                    &classification,
+                    json!({
+                        "snapshot": snapshot,
+                        "dataBreakpoints": breakpoints,
+                    }),
+                ))
+            }
+
+            DebugAction::RemoveDataBreakpoint => {
+                let data_id = input.data_id.as_deref().ok_or_else(|| {
+                    DapError::InvalidArgument(
+                        "`remove_data_breakpoint` requires `data_id`".to_owned(),
+                    )
+                })?;
+                let (snapshot, breakpoints) =
+                    mgr.remove_data_breakpoint(caller, dap_sid, data_id).await?;
+                let text = format_data_breakpoints(&breakpoints);
+                Ok(build_dap_output(
+                    &text,
+                    &classification,
+                    json!({
+                        "snapshot": snapshot,
+                        "dataBreakpoints": breakpoints,
                     }),
                 ))
             }
@@ -424,32 +605,27 @@ impl DapToolConfig {
             }
 
             DebugAction::Disassemble => {
-                let mem_ref = input.memory_reference.as_deref().ok_or_else(|| {
-                    DapError::InvalidArgument(
-                        "`disassemble` requires `memory_reference`".to_owned(),
-                    )
-                })?;
                 let count = input.instruction_count.unwrap_or(16);
-                let (snapshot, instructions) = mgr
-                    .disassemble(
+                let (snapshot, resolved_ref, instructions) = mgr
+                    .disassemble_with_ip_fallback(
                         caller,
                         dap_sid,
-                        mem_ref,
+                        input.memory_reference.as_deref(),
+                        input.thread_id,
+                        input.frame_id,
                         count,
                         input.offset,
                         input.instruction_offset,
                         input.resolve_symbols,
                     )
                     .await?;
-                let mut lines = vec!["Disassembly:".to_owned()];
-                for ins in &instructions {
-                    lines.push(format!("{}  {}", ins.address, ins.instruction));
-                }
+                let text = format_disassembly(&instructions);
                 Ok(build_dap_output(
-                    &lines.join("\n"),
+                    &text,
                     &classification,
                     json!({
                         "snapshot": snapshot,
+                        "memoryReference": resolved_ref,
                         "disassembly": instructions,
                     }),
                 ))
@@ -467,14 +643,10 @@ impl DapToolConfig {
                 let (snapshot, mem) = mgr
                     .read_memory(caller, dap_sid, mem_ref, count, input.offset)
                     .await?;
-                let decoded_len = mem
-                    .data
-                    .as_deref()
-                    .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-                    .map_or(0, |bytes| bytes.len());
-                let text = format!(
-                    "Memory at {}: {} readable byte(s)",
-                    mem.address, decoded_len
+                let text = format_memory_hex_ascii(
+                    &mem.address,
+                    mem.data.as_deref(),
+                    mem.unreadable_bytes,
                 );
                 Ok(build_dap_output(
                     &text,
@@ -484,6 +656,63 @@ impl DapToolConfig {
                         "memoryAddress": mem.address,
                         "memoryData": mem.data,
                         "unreadableBytes": mem.unreadable_bytes,
+                    }),
+                ))
+            }
+
+            DebugAction::WriteMemory => {
+                let mem_ref = input.memory_reference.as_deref().ok_or_else(|| {
+                    DapError::InvalidArgument(
+                        "`write_memory` requires `memory_reference`".to_owned(),
+                    )
+                })?;
+                let raw_data = input.data.as_deref().ok_or_else(|| {
+                    DapError::InvalidArgument("`write_memory` requires `data`".to_owned())
+                })?;
+                let (snapshot, response, requested_bytes) = mgr
+                    .write_memory(
+                        caller,
+                        dap_sid,
+                        mem_ref,
+                        raw_data,
+                        input.offset,
+                        input.allow_partial,
+                    )
+                    .await?;
+                let mut lines = vec!["Memory write completed.".to_owned()];
+                if let Some(bytes_written) = response.bytes_written {
+                    lines.push(format!("Bytes written: {bytes_written}"));
+                }
+                if let Some(offset) = response.offset {
+                    lines.push(format!("Offset: {offset}"));
+                }
+                Ok(build_dap_output(
+                    &lines.join("\n"),
+                    &classification,
+                    json!({
+                        "snapshot": snapshot,
+                        "bytesWritten": response.bytes_written,
+                        "bytesRequested": requested_bytes,
+                        "offset": response.offset,
+                    }),
+                ))
+            }
+
+            DebugAction::CustomRequest => {
+                let command = input.command.as_deref().ok_or_else(|| {
+                    DapError::InvalidArgument("`custom_request` requires `command`".to_owned())
+                })?;
+                let (snapshot, body) = mgr
+                    .custom_request(caller, dap_sid, command, input.arguments)
+                    .await?;
+                let text = format_custom_response(command, &body);
+                Ok(build_dap_output(
+                    &text,
+                    &classification,
+                    json!({
+                        "snapshot": snapshot,
+                        "command": command,
+                        "customBody": body,
                     }),
                 ))
             }
@@ -555,12 +784,21 @@ impl DapToolConfig {
                     sessions
                         .iter()
                         .map(|summary| {
-                            format!(
+                            let mut line = format!(
                                 "{}: {} (adapter={})",
                                 summary.session_id,
                                 summary.status.as_str(),
                                 summary.adapter
-                            )
+                            );
+                            if let Some(ref parent) = summary.parent_session_id {
+                                line.push_str(", parent=");
+                                line.push_str(parent);
+                            }
+                            if !summary.child_session_ids.is_empty() {
+                                line.push_str(", children=");
+                                line.push_str(&summary.child_session_ids.len().to_string());
+                            }
+                            line
                         })
                         .collect::<Vec<_>>()
                         .join("\n")
@@ -595,15 +833,6 @@ impl DapToolConfig {
                     &classification,
                     json!({ "snapshot": snapshot }),
                 ))
-            }
-
-            DebugAction::WriteMemory | DebugAction::CustomRequest => {
-                // Handled explicitly if adapter supports custom/write_memory requests; reject missing args cleanly.
-                let _ = (input.data, input.command, input.arguments);
-                Err(SdkError::InvalidArgument(format!(
-                    "action `{}` requires explicit adapter capability negotiation",
-                    input.action.as_str()
-                )))
             }
         }
     }
