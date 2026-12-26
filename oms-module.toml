@@ -13,7 +13,7 @@ description = "Confined Debug Adapter Protocol (DAP) session manager with read-o
 slot = "tool"
 version_range = "^0.1.0"
 protocol_range = "^0.1.0"
-negotiated_features = ["streaming_progress", "dap_session_manager", "action_approval_classifier"]
+negotiated_features = ["action_approval_classifier", "dap_session_manager", "streaming_progress"]
 
 [[interfaces.capabilities]]
 cap = "process_spawn"

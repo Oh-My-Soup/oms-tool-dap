@@ -29,30 +29,37 @@ impl FakeAdapter {
     }
 
     /// Close the input. The output stays open as long as the returned value.
-    pub(crate) fn close_input(self) -> DuplexStream {
+    pub(super) fn close_input(self) -> DuplexStream {
         self.output
     }
 
     /// Wait until a part of a request has arrived.
-    pub(crate) async fn wait_for_input(&mut self) {
+    pub(super) async fn wait_for_input(&mut self) {
         let part = self.input.fill_buf().await.expect("the pipe is open");
         assert!(!part.is_empty(), "the pipe was closed");
+    }
+
+    /// Read the next wire message (request or response) written by the client.
+    pub(super) async fn next_message(&mut self) -> Option<DapWireMessage> {
+        read_dap_frame(
+            &mut self.input,
+            DEFAULT_MAX_HEADER_BYTES,
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await
+        .ok()
+        .flatten()
     }
 
     /// The next request: its number, command and arguments. `None` if the client closed the pipe,
     /// also in the middle of a frame.
     pub(crate) async fn next_request(&mut self) -> Option<(u64, String, Value)> {
-        let frame = read_dap_frame(
-            &mut self.input,
-            DEFAULT_MAX_HEADER_BYTES,
-            DEFAULT_MAX_FRAME_BYTES,
-        );
-        match frame.await {
-            Ok(Some(DapWireMessage::Request {
+        match self.next_message().await {
+            Some(DapWireMessage::Request {
                 seq,
                 command,
                 arguments,
-            })) => Some((seq, command, arguments.unwrap_or_default())),
+            }) => Some((seq, command, arguments.unwrap_or_default())),
             _ => None,
         }
     }

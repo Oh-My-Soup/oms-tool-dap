@@ -22,15 +22,18 @@ pub mod client;
 pub mod error;
 pub mod framing;
 pub mod policy;
+pub mod registry;
 pub mod session;
 pub mod tool;
 pub mod types;
 
 use std::sync::Arc;
 
+#[cfg(unix)]
+pub use client::validate_unix_socket_path;
 pub use client::{
-    DEFAULT_DAP_REQUEST_TIMEOUT, DapClient, DapClientConfig, LiveDapRuntimeState,
-    default_sanitized_dap_env,
+    DEFAULT_DAP_REQUEST_TIMEOUT, DEFAULT_SOCKET_READY_TIMEOUT, DapClient, DapClientConfig,
+    LiveDapRuntimeState, default_sanitized_dap_env, validate_dap_tcp_target,
 };
 pub use error::DapError;
 pub use framing::{
@@ -47,16 +50,25 @@ pub use policy::{
     WORKSPACE_ROOT_HANDLE, authorize_debug_action_from_specs, authorize_debug_action_with_kernel,
     classify_debug_action, is_readonly_action_name,
 };
+pub use registry::{
+    AdapterDiscoveryMatch, BUILTIN_DAP_ADAPTER_COUNT, BuiltinDapAdapter, DapAdapterRegistry,
+    DapTransportKind, MAX_REGISTERED_ADAPTERS, builtin_dap_adapters,
+};
 pub use session::{
     AdapterRuntime, DapAttachRequest, DapExecutionMode, DapLaunchRequest, DapSessionManager,
 };
 pub use tool::{DAP_TOOL_ID, DapTool, DapToolConfig, DebugAdapter};
 pub use types::{
-    BoundedOutputRing, DEFAULT_MAX_BUFFERED_EVENTS, DEFAULT_MAX_OUTPUT_BYTES, DapBreakpointRecord,
-    DapBufferedEvent, DapCapabilities, DapContinueOutcome, DapDisassembledInstruction,
-    DapEvaluateContext, DapEvaluateResponse, DapInstructionBreakpointRecord, DapModule,
-    DapReadMemoryResponse, DapScope, DapSessionStatus, DapSessionSummary, DapSource,
-    DapSourceBreakpoint, DapStackFrame, DapThread, DapVariable,
+    BoundedOutputRing, DEFAULT_MAX_BUFFERED_EVENTS, DEFAULT_MAX_CHILD_SESSION_DEPTH,
+    DEFAULT_MAX_CHILD_SESSIONS_PER_TREE, DEFAULT_MAX_OUTPUT_BYTES, DapBreakpointRecord,
+    DapBufferedEvent, DapCapabilities, DapContinueOutcome, DapDataBreakpointAccessType,
+    DapDataBreakpointInfoResponse, DapDataBreakpointRecord, DapDisassembledInstruction,
+    DapEvaluateContext, DapEvaluateResponse, DapFunctionBreakpointRecord,
+    DapInstructionBreakpointRecord, DapModule, DapReadMemoryResponse, DapScope, DapSessionStatus,
+    DapSessionSummary, DapSource, DapSourceBreakpoint, DapStackFrame, DapThread, DapTransport,
+    DapVariable, DapWriteMemoryResponse, MAX_BREAKPOINTS_PER_SESSION,
+    MAX_CUSTOM_REQUEST_ARGS_BYTES, MAX_CUSTOM_REQUEST_COMMAND_LEN, MAX_CUSTOM_RESPONSE_BYTES,
+    MAX_WRITE_MEMORY_BYTES, format_memory_hex_ascii, normalize_write_memory_payload,
 };
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.

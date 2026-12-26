@@ -21,6 +21,8 @@ pub struct LiveDapRuntimeState {
     pub stop_reason: Option<String>,
     pub stop_description: Option<String>,
     pub hit_breakpoint_ids: Vec<u64>,
+    pub top_frame_id: Option<u64>,
+    pub instruction_pointer_reference: Option<String>,
     pub exit_code: Option<i64>,
     pub stop_epoch: u64,
     pub output_ring: BoundedOutputRing,
@@ -41,6 +43,8 @@ impl LiveDapRuntimeState {
             stop_reason: None,
             stop_description: None,
             hit_breakpoint_ids: Vec::new(),
+            top_frame_id: None,
+            instruction_pointer_reference: None,
             exit_code: None,
             stop_epoch: 0,
             output_ring: BoundedOutputRing::new(max_output_bytes),
@@ -80,6 +84,8 @@ impl LiveDapRuntimeState {
                 self.status = DapSessionStatus::Stopped;
                 self.stop_epoch = self.stop_epoch.saturating_add(1);
                 self.first_request_after_stop = next_request;
+                self.top_frame_id = None;
+                self.instruction_pointer_reference = None;
                 if let Some(ref payload) = body {
                     self.stop_reason = payload
                         .get("reason")
@@ -152,11 +158,23 @@ impl LiveDapRuntimeState {
         self.events.push_back(event);
     }
 
+    /// Record the innermost stack frame captured while stopped (used by IP-fallback `disassemble`).
+    pub(crate) fn set_top_frame(
+        &mut self,
+        frame_id: u64,
+        instruction_pointer_reference: Option<String>,
+    ) {
+        self.top_frame_id = Some(frame_id);
+        self.instruction_pointer_reference = instruction_pointer_reference;
+    }
+
     /// The program runs, so the last stop no longer describes it.
     fn mark_running(&mut self) {
         self.stop_reason = None;
         self.stop_description = None;
         self.hit_breakpoint_ids.clear();
+        self.top_frame_id = None;
+        self.instruction_pointer_reference = None;
         if self.status != DapSessionStatus::Terminated {
             self.status = DapSessionStatus::Running;
         }

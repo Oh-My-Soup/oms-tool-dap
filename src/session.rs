@@ -4,35 +4,43 @@
 //! Enforces:
 //! - Multi-session registry keyed by `session_id` (plus per-OMS-[`SessionId`] ownership isolation).
 //! - Workspace path containment on `launch.program`, `cwd`, and breakpoint source `file` paths.
+//! - Stdio, localhost TCP (SSRF-safe), and Unix domain socket (`#[cfg(unix)]`) DAP transports.
+//! - Reverse-request `startDebugging` child-session trees with bounded depth/count and synchronized
+//!   parent-child teardown.
 //! - Bounded output ring buffer per debug session (`output`).
 //! - Clean adapter subprocess termination on `disconnect`, `terminate`, or `Drop`.
 
 mod breakpoints;
+mod children;
 mod execution;
 mod inspection;
+mod spawner;
+#[cfg(test)]
+mod tests;
 
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use oms_confinement::ConfinementPolicy;
 use oms_contracts::SessionId;
 use serde_json::{Value, json};
 use tokio::{sync::Mutex, task::JoinSet};
 
+use self::spawner::validate_attach_host;
 use crate::{
     client::{DapClient, DapClientConfig},
     error::DapError,
     policy::{DapAdapterPrincipal, DapWorkspaceRoot},
     types::{
-        DapBreakpointRecord, DapBufferedEvent, DapCapabilities, DapInstructionBreakpointRecord,
-        DapSessionStatus, DapSessionSummary,
+        DEFAULT_MAX_CHILD_SESSION_DEPTH, DEFAULT_MAX_CHILD_SESSIONS_PER_TREE, DapBreakpointRecord,
+        DapBufferedEvent, DapCapabilities, DapDataBreakpointRecord, DapFunctionBreakpointRecord,
+        DapInstructionBreakpointRecord, DapSessionStatus, DapSessionSummary, DapTransport,
     },
 };
 
@@ -94,6 +102,7 @@ struct SessionStart {
     adapter_name: String,
     adapter_program: PathBuf,
     adapter_args: Vec<String>,
+    transport: DapTransport,
     principal: Option<Arc<DapAdapterPrincipal>>,
     runtime: Option<AdapterRuntime>,
     cwd: PathBuf,
@@ -105,34 +114,56 @@ struct SessionStart {
     first_stop: Option<Duration>,
 }
 
-struct ManagedDapSession {
-    dap_session_id: String,
-    owner_oms_session: SessionId,
-    adapter_name: String,
-    cwd: PathBuf,
-    program: Option<PathBuf>,
-    client: Arc<DapClient>,
-    source_breakpoints: Mutex<BTreeMap<PathBuf, Vec<DapBreakpointRecord>>>,
-    instruction_breakpoints: Mutex<Vec<DapInstructionBreakpointRecord>>,
-    /// Held while a breakpoint is changed. A request replaces all breakpoints, so each change has to
-    /// know the result of the one before.
-    breakpoint_change: Mutex<()>,
+pub(super) struct ManagedDapSession {
+    pub(super) dap_session_id: String,
+    pub(super) owner_oms_session: SessionId,
+    pub(super) adapter_name: String,
+    pub(super) cwd: PathBuf,
+    pub(super) program: Option<PathBuf>,
+    pub(super) client: Arc<DapClient>,
+    pub(super) parent_session_id: Option<String>,
+    pub(super) root_session_id: String,
+    pub(super) depth: usize,
+    pub(super) child_session_ids: Mutex<Vec<String>>,
+    pub(super) pending_children: AtomicUsize,
+    pub(super) tearing_down: AtomicBool,
+    pub(super) source_breakpoints: Mutex<BTreeMap<PathBuf, Vec<DapBreakpointRecord>>>,
+    pub(super) function_breakpoints: Mutex<Vec<DapFunctionBreakpointRecord>>,
+    pub(super) instruction_breakpoints: Mutex<Vec<DapInstructionBreakpointRecord>>,
+    pub(super) data_breakpoints: Mutex<Vec<DapDataBreakpointRecord>>,
+    /// Tree-wide lock shared by the root session and all of its `startDebugging` descendants,
+    /// serializing breakpoint mutations and peer propagation without lock-order deadlocks.
+    pub(super) tree_breakpoint_change: Arc<Mutex<()>>,
+    /// Set once the session has completed initial breakpoint replay and is ready to receive
+    /// propagated breakpoint updates from tree peers.
+    pub(super) ready_for_breakpoints: AtomicBool,
 }
 
 impl ManagedDapSession {
     /// Whether the adapter started the debugged program. Otherwise the user did, and the program
     /// goes on without the debugger.
-    fn launched_program(&self) -> bool {
+    pub(super) fn launched_program(&self) -> bool {
         self.program.is_some()
     }
 
-    async fn summary(&self) -> DapSessionSummary {
+    pub(super) fn is_tearing_down(&self) -> bool {
+        self.tearing_down.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn mark_tearing_down(&self) {
+        self.tearing_down.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) async fn summary(&self) -> DapSessionSummary {
         let (bp_files, bp_count) = {
             let guard = self.source_breakpoints.lock().await;
             let count: usize = guard.values().map(Vec::len).sum();
             (guard.len(), count)
         };
+        let fn_bp_count = self.function_breakpoints.lock().await.len();
         let ibp_count = self.instruction_breakpoints.lock().await.len();
+        let dbp_count = self.data_breakpoints.lock().await.len();
+        let child_ids = self.child_session_ids.lock().await.clone();
 
         self.client
             .with_runtime(|rt| DapSessionSummary {
@@ -148,25 +179,72 @@ impl ManagedDapSession {
                 stop_reason: rt.stop_reason.clone(),
                 stop_description: rt.stop_description.clone(),
                 hit_breakpoint_ids: rt.hit_breakpoint_ids.clone(),
+                instruction_pointer_reference: rt.instruction_pointer_reference.clone(),
                 breakpoint_files: bp_files,
                 breakpoint_count: bp_count,
+                function_breakpoint_count: fn_bp_count,
                 instruction_breakpoint_count: ibp_count,
+                data_breakpoint_count: dbp_count,
                 output_bytes: rt.output_ring.cumulative_bytes(),
                 output_truncated: rt.output_ring.is_truncated(),
                 exit_code: rt.exit_code,
+                parent_session_id: self.parent_session_id.clone(),
+                child_session_ids: child_ids,
             })
             .await
     }
 }
 
+pub(super) struct SessionRegistryState {
+    pub(super) workspace: DapWorkspaceRoot,
+    pub(super) client_config: DapClientConfig,
+    pub(super) execution_mode: DapExecutionMode,
+    pub(super) max_child_depth: AtomicUsize,
+    pub(super) max_children_per_tree: AtomicUsize,
+    pub(super) sessions: Mutex<BTreeMap<String, Arc<ManagedDapSession>>>,
+    /// Parent sessions currently completing `launch`/`attach` handshake (visible to
+    /// `startDebugging` reverse requests, hidden from `list_sessions` until ready).
+    pub(super) starting_parents: Mutex<BTreeMap<String, Arc<ManagedDapSession>>>,
+    pub(super) active_by_owner: Mutex<BTreeMap<SessionId, String>>,
+    pub(super) next_session_num: AtomicU64,
+}
+
+impl SessionRegistryState {
+    pub(super) async fn initialize_adapter(
+        &self,
+        client: &DapClient,
+    ) -> Result<DapCapabilities, DapError> {
+        let body = client
+            .send_request(
+                "initialize",
+                Some(json!({
+                    "clientID": "oms-tool-dap",
+                    "clientName": "OMS v2 Confined DAP Client",
+                    "adapterID": client.adapter_name(),
+                    "pathFormat": "path",
+                    "linesStartAt1": true,
+                    "columnsStartAt1": true,
+                    "supportsVariableType": true,
+                    "supportsMemoryReferences": true,
+                    "supportsStartDebuggingRequest": client.supports_start_debugging(),
+                })),
+                None,
+            )
+            .await?;
+
+        let caps: DapCapabilities = if body.is_null() {
+            DapCapabilities::default()
+        } else {
+            serde_json::from_value(body).unwrap_or_default()
+        };
+        client.set_capabilities(caps.clone()).await;
+        Ok(caps)
+    }
+}
+
 /// Multi-session DAP registry & protocol coordinator.
 pub struct DapSessionManager {
-    workspace: DapWorkspaceRoot,
-    client_config: DapClientConfig,
-    execution_mode: DapExecutionMode,
-    sessions: Mutex<BTreeMap<String, Arc<ManagedDapSession>>>,
-    active_by_owner: Mutex<BTreeMap<SessionId, String>>,
-    next_session_num: AtomicU64,
+    pub(super) state: Arc<SessionRegistryState>,
 }
 
 impl DapSessionManager {
@@ -178,27 +256,50 @@ impl DapSessionManager {
     ) -> Result<Self, DapError> {
         let workspace = DapWorkspaceRoot::new(workspace_dir)?;
         Ok(Self {
-            workspace,
-            client_config,
-            execution_mode,
-            sessions: Mutex::new(BTreeMap::new()),
-            active_by_owner: Mutex::new(BTreeMap::new()),
-            next_session_num: AtomicU64::new(1),
+            state: Arc::new(SessionRegistryState {
+                workspace,
+                client_config,
+                execution_mode,
+                max_child_depth: AtomicUsize::new(DEFAULT_MAX_CHILD_SESSION_DEPTH),
+                max_children_per_tree: AtomicUsize::new(DEFAULT_MAX_CHILD_SESSIONS_PER_TREE),
+                sessions: Mutex::new(BTreeMap::new()),
+                starting_parents: Mutex::new(BTreeMap::new()),
+                active_by_owner: Mutex::new(BTreeMap::new()),
+                next_session_num: AtomicU64::new(1),
+            }),
         })
     }
 
+    /// Override maximum `startDebugging` child-session nesting depth and total descendants per
+    /// root session tree (`CS-37`).
+    pub fn with_child_session_limits(self, max_depth: usize, max_children_per_tree: usize) -> Self {
+        self.set_child_session_limits(max_depth, max_children_per_tree);
+        self
+    }
+
+    /// Update `startDebugging` child-session depth and count bounds.
+    pub fn set_child_session_limits(&self, max_depth: usize, max_children_per_tree: usize) {
+        self.state
+            .max_child_depth
+            .store(max_depth, Ordering::Relaxed);
+        self.state
+            .max_children_per_tree
+            .store(max_children_per_tree, Ordering::Relaxed);
+    }
+
     pub fn workspace(&self) -> &DapWorkspaceRoot {
-        &self.workspace
+        &self.state.workspace
     }
 
     /// The requested ID, or a new one, that no session has.
     async fn free_session_id(&self, requested: Option<String>) -> Result<String, DapError> {
-        let sessions = self.sessions.lock().await;
+        let sessions = self.state.sessions.lock().await;
+        let starting = self.state.starting_parents.lock().await;
         let Some(id) = requested else {
             loop {
-                let number = self.next_session_num.fetch_add(1, Ordering::Relaxed);
+                let number = self.state.next_session_num.fetch_add(1, Ordering::Relaxed);
                 let id = format!("dap-session-{number}");
-                if !sessions.contains_key(&id) {
+                if !sessions.contains_key(&id) && !starting.contains_key(&id) {
                     return Ok(id);
                 }
             }
@@ -209,13 +310,13 @@ impl DapSessionManager {
                 "session_id must be 1..=128 bytes".to_owned(),
             ));
         }
-        if sessions.contains_key(id) {
+        if sessions.contains_key(id) || starting.contains_key(id) {
             return Err(session_exists(id));
         }
         Ok(id.to_owned())
     }
 
-    async fn resolve_session(
+    pub(super) async fn resolve_session(
         &self,
         caller: SessionId,
         dap_session_id: Option<&str>,
@@ -223,6 +324,7 @@ impl DapSessionManager {
         let key = match dap_session_id {
             Some(requested) => requested.to_owned(),
             None => self
+                .state
                 .active_by_owner
                 .lock()
                 .await
@@ -236,6 +338,7 @@ impl DapSessionManager {
         };
 
         let sess = self
+            .state
             .sessions
             .lock()
             .await
@@ -269,7 +372,7 @@ impl DapSessionManager {
     /// Whether a call can reach an adapter without a sandbox, for any caller. `None` if there is no
     /// such session yet, or another call is changing the sessions.
     pub(crate) fn may_reach_unconfined(&self, dap_session_id: Option<&str>) -> Option<bool> {
-        let sessions = self.sessions.try_lock().ok()?;
+        let sessions = self.state.sessions.try_lock().ok()?;
         match dap_session_id {
             Some(id) => sessions
                 .get(id)
@@ -283,100 +386,28 @@ impl DapSessionManager {
         }
     }
 
-    async fn spawn_adapter_client(
-        &self,
-        adapter_name: &str,
-        cwd: &Path,
-        adapter_program: &Path,
-        adapter_args: &[String],
-        principal: Option<Arc<DapAdapterPrincipal>>,
-        runtime: Option<AdapterRuntime>,
-    ) -> Result<Arc<DapClient>, DapError> {
-        let mut client_config = self.client_config.clone();
-        let mut execution_mode = self.execution_mode;
-        if let Some(runtime) = runtime {
-            execution_mode = runtime.execution_mode;
-            if let Some(env) = runtime.env {
-                client_config.allowed_env = env;
-            }
-        }
-        let client = match execution_mode {
-            DapExecutionMode::CleanEnvProcess => {
-                DapClient::spawn_clean_env(
-                    adapter_name,
-                    cwd,
-                    adapter_program,
-                    adapter_args,
-                    principal,
-                    client_config,
-                )
-                .await?
-            }
-            DapExecutionMode::OsConfined => {
-                let principal = principal.ok_or_else(|| DapError::CapabilityDenied {
-                    action: "spawn_dap_adapter".to_owned(),
-                    reason: "OsConfined DAP mode requires an attenuated DapAdapterPrincipal"
-                        .to_owned(),
-                })?;
-                let mut policy =
-                    ConfinementPolicy::new(adapter_program, principal.auth_domain.as_str())
-                        .with_allow_network(principal.granted_caps.flags.network_connect)
-                        .with_allow_subprocess(false)
-                        .with_allowed_env(client_config.allowed_env.clone());
-                if self.workspace.as_path().is_dir() {
-                    policy = policy
-                        .with_read_only_path(self.workspace.as_path())
-                        .with_working_dir(cwd);
-                }
-                DapClient::spawn_confined(
-                    adapter_name,
-                    principal,
-                    policy,
-                    adapter_args,
-                    client_config,
-                )
-                .await?
-            }
-        };
-        Ok(Arc::new(client))
-    }
-
-    async fn initialize_adapter(&self, client: &DapClient) -> Result<DapCapabilities, DapError> {
-        let body = client
-            .send_request(
-                "initialize",
-                Some(json!({
-                    "clientID": "oms-tool-dap",
-                    "clientName": "OMS v2 Confined DAP Client",
-                    "adapterID": client.adapter_name(),
-                    "pathFormat": "path",
-                    "linesStartAt1": true,
-                    "columnsStartAt1": true,
-                    "supportsVariableType": true,
-                    "supportsMemoryReferences": true,
-                })),
-                None,
-            )
-            .await?;
-
-        let caps: DapCapabilities = if body.is_null() {
-            DapCapabilities::default()
-        } else {
-            serde_json::from_value(body).unwrap_or_default()
-        };
-        client.set_capabilities(caps.clone()).await;
-        Ok(caps)
-    }
-
-    /// Launch a workspace-contained program under a new managed DAP debug session.
+    /// Launch a workspace-contained program under a new managed DAP debug session (stdio transport).
     pub async fn launch(
         &self,
         caller: SessionId,
         req: DapLaunchRequest,
     ) -> Result<DapSessionSummary, DapError> {
+        self.launch_with_transport(caller, req, DapTransport::Stdio)
+            .await
+    }
+
+    /// Launch a workspace-contained program under a new managed DAP debug session using an
+    /// explicit [`DapTransport`] (stdio, localhost TCP, or Unix domain socket).
+    pub async fn launch_with_transport(
+        &self,
+        caller: SessionId,
+        req: DapLaunchRequest,
+        transport: DapTransport,
+    ) -> Result<DapSessionSummary, DapError> {
         // Validate `cwd` and `launch.program` workspace containment BEFORE spawning!
         let cwd = self.resolve_cwd(req.cwd.as_deref())?;
         let program = self
+            .state
             .workspace
             .resolve_launch_program(&req.program, req.accepts_directory_program)?;
         let arguments = json!({
@@ -393,6 +424,7 @@ impl DapSessionManager {
                 adapter_name: req.adapter_name,
                 adapter_program: req.adapter_program,
                 adapter_args: req.adapter_args,
+                transport,
                 principal: req.principal,
                 runtime: req.runtime,
                 cwd,
@@ -405,11 +437,23 @@ impl DapSessionManager {
         .await
     }
 
-    /// Attach to a target process or port under a new managed DAP debug session.
+    /// Attach to a target process or port under a new managed DAP debug session (stdio transport).
     pub async fn attach(
         &self,
         caller: SessionId,
         req: DapAttachRequest,
+    ) -> Result<DapSessionSummary, DapError> {
+        self.attach_with_transport(caller, req, DapTransport::Stdio)
+            .await
+    }
+
+    /// Attach to a target process or port under a new managed DAP debug session using an explicit
+    /// [`DapTransport`] (stdio, localhost TCP, or Unix domain socket).
+    pub async fn attach_with_transport(
+        &self,
+        caller: SessionId,
+        req: DapAttachRequest,
+        transport: DapTransport,
     ) -> Result<DapSessionSummary, DapError> {
         if req.pid.is_none() && req.port.is_none() {
             return Err(DapError::InvalidArgument(
@@ -444,6 +488,7 @@ impl DapSessionManager {
                 adapter_name: req.adapter_name,
                 adapter_program: req.adapter_program,
                 adapter_args: req.adapter_args,
+                transport,
                 principal: req.principal,
                 runtime: req.runtime,
                 cwd,
@@ -458,8 +503,8 @@ impl DapSessionManager {
 
     fn resolve_cwd(&self, requested: Option<&str>) -> Result<PathBuf, DapError> {
         match requested {
-            Some(raw_cwd) => self.workspace.resolve_contained_path(raw_cwd),
-            None => Ok(self.workspace.as_path().to_path_buf()),
+            Some(raw_cwd) => self.state.workspace.resolve_contained_path(raw_cwd),
+            None => Ok(self.state.workspace.as_path().to_path_buf()),
         }
     }
 
@@ -475,21 +520,57 @@ impl DapSessionManager {
                 &start.cwd,
                 &start.adapter_program,
                 &start.adapter_args,
+                &start.transport,
                 start.principal,
                 start.runtime,
             )
             .await?;
+        client.set_start_debugging_handler(
+            self.state
+                .make_start_debugging_handler(dap_session_id.clone()),
+        );
+
         let session = Arc::new(ManagedDapSession {
-            dap_session_id,
+            dap_session_id: dap_session_id.clone(),
             owner_oms_session: caller,
             adapter_name: start.adapter_name,
             cwd: start.cwd,
             program: start.program,
             client,
+            parent_session_id: None,
+            root_session_id: dap_session_id.clone(),
+            depth: 0,
+            child_session_ids: Mutex::new(Vec::new()),
+            pending_children: AtomicUsize::new(0),
+            tearing_down: AtomicBool::new(false),
             source_breakpoints: Mutex::new(BTreeMap::new()),
+            function_breakpoints: Mutex::new(Vec::new()),
             instruction_breakpoints: Mutex::new(Vec::new()),
-            breakpoint_change: Mutex::new(()),
+            data_breakpoints: Mutex::new(Vec::new()),
+            tree_breakpoint_change: Arc::new(Mutex::new(())),
+            ready_for_breakpoints: AtomicBool::new(true),
         });
+
+        // Reserve in `starting_parents` so reverse `startDebugging` during `launch`/`attach`
+        // finds the parent, while keeping `list_sessions` blind to incomplete launches.
+        {
+            let sessions = self.state.sessions.lock().await;
+            let mut starting = self.state.starting_parents.lock().await;
+            if sessions.contains_key(&dap_session_id) || starting.contains_key(&dap_session_id) {
+                drop(starting);
+                drop(sessions);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup; return duplicate session id error"
+                )]
+                let _ = session
+                    .client
+                    .disconnect_and_kill(session.launched_program())
+                    .await;
+                return Err(session_exists(&dap_session_id));
+            }
+            starting.insert(dap_session_id.clone(), Arc::clone(&session));
+        }
 
         let started = async {
             self.start_debuggee(
@@ -499,9 +580,23 @@ impl DapSessionManager {
                 start.first_stop,
             )
             .await?;
-            self.register_session(&session).await
+            self.register_starting_session(&session).await
         };
         if let Err(error) = started.await {
+            {
+                let _sessions = self.state.sessions.lock().await;
+                let mut starting = self.state.starting_parents.lock().await;
+                session.mark_tearing_down();
+                starting.remove(&dap_session_id);
+            }
+            let orphan_children = session.child_session_ids.lock().await.clone();
+            for child_id in orphan_children {
+                drop(
+                    self.state
+                        .teardown_subtree(&child_id, session.launched_program())
+                        .await,
+                );
+            }
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort cleanup; the error of the start is the one to report"
@@ -526,11 +621,11 @@ impl DapSessionManager {
         arguments: Value,
         first_stop: Option<Duration>,
     ) -> Result<(), DapError> {
-        let capabilities = self.initialize_adapter(client).await?;
+        let capabilities = self.state.initialize_adapter(client).await?;
         let started = client.begin_request(command, Some(arguments), None).await?;
         let configure = async {
             client
-                .wait_for_initialized(self.client_config.request_timeout)
+                .wait_for_initialized(self.state.client_config.request_timeout)
                 .await?;
             if capabilities.supports_configuration_done_request {
                 client
@@ -558,18 +653,75 @@ impl DapSessionManager {
         Ok(())
     }
 
-    /// Make the session known and active. Another call may have taken its ID during the start.
-    async fn register_session(&self, session: &Arc<ManagedDapSession>) -> Result<(), DapError> {
-        let mut sessions = self.sessions.lock().await;
-        if sessions.contains_key(&session.dap_session_id) {
-            return Err(session_exists(&session.dap_session_id));
+    /// Make the session known and active. Another call may have taken its ID during the start,
+    /// or `shutdown_all()` may have torn it down concurrently.
+    #[cfg(test)]
+    pub(super) async fn register_session(
+        &self,
+        session: &Arc<ManagedDapSession>,
+    ) -> Result<(), DapError> {
+        self.register_session_inner(session, false).await
+    }
+
+    /// Promote a session from `starting_parents` into `sessions`, refusing to resurrect a session
+    /// that `shutdown_all()` concurrently drained or marked as tearing down.
+    async fn register_starting_session(
+        &self,
+        session: &Arc<ManagedDapSession>,
+    ) -> Result<(), DapError> {
+        self.register_session_inner(session, true).await
+    }
+
+    async fn register_session_inner(
+        &self,
+        session: &Arc<ManagedDapSession>,
+        require_starting_entry: bool,
+    ) -> Result<(), DapError> {
+        {
+            let mut sessions = self.state.sessions.lock().await;
+            let mut starting = self.state.starting_parents.lock().await;
+            if session.is_tearing_down() {
+                return Err(DapError::TransportClosed(format!(
+                    "DAP session `{}` was shut down during startup",
+                    session.dap_session_id
+                )));
+            }
+            if require_starting_entry {
+                let removed = starting.remove(&session.dap_session_id);
+                let matches_starting = removed
+                    .as_ref()
+                    .is_some_and(|entry| Arc::ptr_eq(entry, session));
+                if !matches_starting {
+                    if let Some(other) = removed {
+                        starting.insert(other.dap_session_id.clone(), other);
+                    }
+                    return Err(DapError::TransportClosed(format!(
+                        "DAP session `{}` was shut down during startup",
+                        session.dap_session_id
+                    )));
+                }
+            } else {
+                starting.remove(&session.dap_session_id);
+            }
+            if sessions.contains_key(&session.dap_session_id) {
+                return Err(session_exists(&session.dap_session_id));
+            }
+            sessions.insert(session.dap_session_id.clone(), Arc::clone(session));
         }
-        sessions.insert(session.dap_session_id.clone(), Arc::clone(session));
-        drop(sessions);
-        self.active_by_owner
-            .lock()
-            .await
-            .insert(session.owner_oms_session, session.dap_session_id.clone());
+
+        // Only update `active_by_owner` while verifying (in `active_by_owner` -> `sessions` lock
+        // order, matching `teardown_subtree`) that `session` was not concurrently torn down.
+        let mut active = self.state.active_by_owner.lock().await;
+        let still_live = {
+            let sessions = self.state.sessions.lock().await;
+            !session.is_tearing_down()
+                && sessions
+                    .get(&session.dap_session_id)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, session))
+        };
+        if still_live {
+            active.insert(session.owner_oms_session, session.dap_session_id.clone());
+        }
         Ok(())
     }
 
@@ -593,9 +745,20 @@ impl DapSessionManager {
         Ok(sess.client.pid())
     }
 
+    /// Local TCP port backing `dap_session_id` when running over TCP transport.
+    pub async fn adapter_tcp_port(
+        &self,
+        caller: SessionId,
+        dap_session_id: Option<&str>,
+    ) -> Result<Option<u16>, DapError> {
+        let sess = self.resolve_session(caller, dap_session_id).await?;
+        Ok(sess.client.tcp_port())
+    }
+
     /// Read-only `sessions`: list all managed DAP sessions belonging to `caller`.
     pub async fn list_sessions(&self, caller: SessionId) -> Vec<DapSessionSummary> {
         let owned: Vec<Arc<ManagedDapSession>> = self
+            .state
             .sessions
             .lock()
             .await
@@ -610,7 +773,8 @@ impl DapSessionManager {
         out
     }
 
-    /// Terminate debuggee (`terminate` if supported) and cleanly disconnect & kill adapter subprocess.
+    /// Terminate debuggee (`terminate` if supported) and cleanly disconnect & kill adapter
+    /// subprocess (synchronously tearing down any `startDebugging` child sessions).
     pub async fn terminate(
         &self,
         caller: SessionId,
@@ -657,8 +821,8 @@ impl DapSessionManager {
         .await
     }
 
-    /// Disconnect from the DAP adapter, remove the session from the active registry, and
-    /// terminate & reap the adapter subprocess cleanly.
+    /// Disconnect from the DAP adapter, synchronously tear down all child sessions in its subtree,
+    /// remove them from the active registry, and terminate & reap the adapter subprocess cleanly.
     ///
     /// The session is removed even if the adapter cannot be killed; the error is still returned.
     pub async fn disconnect(
@@ -668,26 +832,13 @@ impl DapSessionManager {
         terminate_debuggee: bool,
     ) -> Result<DapSessionSummary, DapError> {
         let sess = self.resolve_session(caller, dap_session_id).await?;
-        let killed = sess.client.disconnect_and_kill(terminate_debuggee).await;
-        let summary = sess.summary().await;
-
-        self.sessions.lock().await.remove(&sess.dap_session_id);
-        let mut active_guard = self.active_by_owner.lock().await;
-        if active_guard.get(&caller).map(String::as_str) == Some(sess.dap_session_id.as_str()) {
-            active_guard.remove(&caller);
-            // Fall back to another remaining session owned by `caller` if any exist.
-            let next_active = self
-                .sessions
-                .lock()
-                .await
-                .values()
-                .find(|session| session.owner_oms_session == caller)
-                .map(|session| session.dap_session_id.clone());
-            if let Some(next_id) = next_active {
-                active_guard.insert(caller, next_id);
-            }
-        }
-
+        let Some((summary, killed)) = self
+            .state
+            .teardown_subtree(&sess.dap_session_id, terminate_debuggee)
+            .await
+        else {
+            return Err(DapError::SessionNotFound(sess.dap_session_id.clone()));
+        };
         killed.map(|()| summary)
     }
 
@@ -695,12 +846,18 @@ impl DapSessionManager {
     /// that a session attached to go on.
     pub async fn shutdown_all(&self) {
         let drained: Vec<Arc<ManagedDapSession>> = {
-            let mut guard = self.sessions.lock().await;
-            let list = guard.values().cloned().collect();
+            let mut guard = self.state.sessions.lock().await;
+            let mut starting = self.state.starting_parents.lock().await;
+            let mut all: Vec<Arc<ManagedDapSession>> = guard.values().cloned().collect();
+            all.extend(starting.values().cloned());
+            for session in &all {
+                session.mark_tearing_down();
+            }
             guard.clear();
-            list
+            starting.clear();
+            all
         };
-        self.active_by_owner.lock().await.clear();
+        self.state.active_by_owner.lock().await.clear();
         // At the same time, because each adapter may need a moment to end.
         let mut shutdowns = JoinSet::new();
         for session in drained {
@@ -717,278 +874,4 @@ impl DapSessionManager {
 
 fn session_exists(id: &str) -> DapError {
     DapError::InvalidArgument(format!("DAP session `{id}` already exists"))
-}
-
-fn validate_attach_host(raw: &str) -> Result<(), DapError> {
-    if raw.is_empty() || raw.len() > 255 {
-        return Err(DapError::InvalidArgument(
-            "attach `host` must be 1..=255 characters".to_owned(),
-        ));
-    }
-    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        return Err(DapError::InvalidArgument(
-            "attach `host` must not contain whitespace or control characters".to_owned(),
-        ));
-    }
-    if raw.starts_with('-') {
-        return Err(DapError::InvalidArgument(
-            "attach `host` must not start with `-`".to_owned(),
-        ));
-    }
-    if !raw
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | ':' | '[' | ']'))
-    {
-        return Err(DapError::InvalidArgument(format!(
-            "attach `host` `{raw}` contains forbidden characters"
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{client::fake_adapter::FakeAdapter, framing::DapWireMessage};
-
-    const CALLER: SessionId = SessionId::new(1);
-
-    /// Longer than any step here takes.
-    const DEADLINE: Duration = Duration::from_secs(10);
-
-    fn manager() -> DapSessionManager {
-        let workspace = std::env::temp_dir();
-        DapSessionManager::new(
-            &workspace,
-            DapClientConfig::for_workspace(&workspace),
-            DapExecutionMode::OsConfined,
-        )
-        .expect("session manager")
-    }
-
-    /// `program` is `None` for a session that attached to one.
-    async fn register(
-        mgr: &DapSessionManager,
-        dap_session_id: &str,
-        program: Option<&str>,
-        client: DapClient,
-    ) {
-        let session = Arc::new(ManagedDapSession {
-            dap_session_id: dap_session_id.to_owned(),
-            owner_oms_session: CALLER,
-            adapter_name: "fake".to_owned(),
-            cwd: PathBuf::from("/"),
-            program: program.map(PathBuf::from),
-            client: Arc::new(client),
-            source_breakpoints: Mutex::new(BTreeMap::new()),
-            instruction_breakpoints: Mutex::new(Vec::new()),
-            breakpoint_change: Mutex::new(()),
-        });
-        mgr.register_session(&session).await.expect("a free ID");
-    }
-
-    fn connect() -> (FakeAdapter, DapClient) {
-        FakeAdapter::connect(4096, DapClientConfig::for_workspace(Path::new("/")))
-    }
-
-    /// A stopped session whose adapter the test plays.
-    async fn stopped_session(mgr: &DapSessionManager) -> FakeAdapter {
-        let (mut adapter, client) = connect();
-        adapter
-            .send_event("stopped", json!({ "reason": "breakpoint", "threadId": 4 }))
-            .await;
-        let stop = client
-            .wait_for_stop_or_terminate(0, DEADLINE)
-            .await
-            .expect("the adapter is there");
-        assert_eq!(stop, (DapSessionStatus::Stopped, false));
-        register(mgr, "stopped", Some("/app"), client).await;
-        adapter
-    }
-
-    #[tokio::test]
-    async fn a_refused_resume_leaves_the_program_stopped() {
-        let mgr = manager();
-        let mut adapter = stopped_session(&mgr).await;
-        let (resumed, _) = tokio::join!(
-            mgr.continue_exec(CALLER, None, Some(9), Duration::ZERO),
-            adapter.answer("continue", Err("no thread 9")),
-        );
-        assert!(
-            matches!(&resumed, Err(DapError::AdapterCommandFailed { .. })),
-            "{resumed:?}"
-        );
-        let listed = mgr.list_sessions(CALLER).await;
-        assert_eq!(listed[0].status, DapSessionStatus::Stopped);
-        assert_eq!(listed[0].stop_reason.as_deref(), Some("breakpoint"));
-    }
-
-    #[tokio::test]
-    async fn a_running_program_has_no_stop_reason() {
-        let mgr = manager();
-        let mut adapter = stopped_session(&mgr).await;
-        let (resumed, _) = tokio::join!(
-            mgr.continue_exec(CALLER, None, None, Duration::ZERO),
-            adapter.answer("continue", Ok(json!({}))),
-        );
-        let resumed = resumed.expect("continue");
-        assert!(resumed.timed_out);
-        assert_eq!(resumed.state, DapSessionStatus::Running);
-        assert_eq!(resumed.snapshot.stop_reason, None);
-    }
-
-    #[tokio::test]
-    async fn the_answer_to_a_cancelled_resume_still_counts() {
-        for (answer, status, stop_reason) in [
-            (
-                Err("no thread 4"),
-                DapSessionStatus::Stopped,
-                Some("breakpoint"),
-            ),
-            (Ok(json!({})), DapSessionStatus::Running, None),
-        ] {
-            let mgr = manager();
-            let mut adapter = stopped_session(&mgr).await;
-            tokio::select! {
-                resumed = mgr.continue_exec(CALLER, None, None, DEADLINE) => {
-                    panic!("nobody has read the answer yet: {resumed:?}")
-                }
-                _ = adapter.answer("continue", answer) => {}
-            }
-
-            // Answers are read in their order.
-            let (threads, _) = tokio::join!(
-                mgr.threads(CALLER, None),
-                adapter.answer("threads", Ok(json!({ "threads": [] }))),
-            );
-            threads.expect("the session goes on");
-            let listed = mgr.list_sessions(CALLER).await;
-            assert_eq!(listed[0].status, status);
-            assert_eq!(listed[0].stop_reason.as_deref(), stop_reason);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_stop_that_comes_before_the_answer_to_a_resume_counts() {
-        let mgr = manager();
-        let mut adapter = stopped_session(&mgr).await;
-        let (resumed, ()) = tokio::join!(mgr.step_over(CALLER, None, None, DEADLINE), async {
-            let (request_seq, command, _) = adapter.next_request().await.expect("a request");
-            adapter
-                .send_event("stopped", json!({ "reason": "step" }))
-                .await;
-            adapter
-                .send(&DapWireMessage::Response {
-                    seq: 0,
-                    request_seq,
-                    success: true,
-                    command,
-                    message: None,
-                    body: None,
-                })
-                .await;
-        });
-        let resumed = resumed.expect("next");
-        assert_eq!(resumed.state, DapSessionStatus::Stopped);
-        assert_eq!(resumed.snapshot.stop_reason.as_deref(), Some("step"));
-    }
-
-    #[tokio::test]
-    async fn a_lost_connection_is_not_the_end_of_the_program() {
-        for command in ["continue", "pause"] {
-            for has_terminated in [true, false] {
-                let mgr = manager();
-                let mut adapter = stopped_session(&mgr).await;
-                let play = async {
-                    adapter.answer(command, Ok(json!({}))).await;
-                    if has_terminated {
-                        adapter.send_event("terminated", json!({})).await;
-                    }
-                    drop(adapter);
-                };
-                let result = if command == "pause" {
-                    let (paused, ()) = tokio::join!(mgr.pause(CALLER, None, None, DEADLINE), play);
-                    paused.map(|summary| summary.status)
-                } else {
-                    let (resumed, ()) =
-                        tokio::join!(mgr.continue_exec(CALLER, None, None, DEADLINE), play);
-                    resumed.map(|outcome| outcome.state)
-                };
-                if has_terminated {
-                    let status = result.expect("the adapter said what happened");
-                    assert_eq!(status, DapSessionStatus::Terminated);
-                } else {
-                    assert!(
-                        matches!(&result, Err(DapError::ConnectionLost(_))),
-                        "{command}: {result:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn an_answer_that_cannot_be_read_is_not_an_empty_list() {
-        let mgr = manager();
-        let mut adapter = stopped_session(&mgr).await;
-        let (threads, _) = tokio::join!(
-            mgr.threads(CALLER, None),
-            adapter.answer(
-                "threads",
-                Ok(json!({ "threads": [{ "id": -1, "name": "x" }] }))
-            ),
-        );
-        assert!(
-            matches!(&threads, Err(DapError::Protocol(reason)) if reason.contains("threads")),
-            "{threads:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn only_a_launched_program_ends_with_its_session() {
-        for (program, is_ended) in [(Some("/app"), true), (None, false)] {
-            let mgr = manager();
-            let (mut adapter, client) = connect();
-            register(&mgr, "one", program, client).await;
-            let (left, arguments) = tokio::join!(
-                mgr.leave(CALLER, None),
-                adapter.answer("disconnect", Ok(Value::Null)),
-            );
-            left.expect("disconnect");
-            assert_eq!(arguments["terminateDebuggee"], is_ended);
-
-            let (mut adapter, client) = connect();
-            register(&mgr, "two", program, client).await;
-            let ((), arguments) = tokio::join!(
-                mgr.shutdown_all(),
-                adapter.answer("disconnect", Ok(Value::Null)),
-            );
-            assert_eq!(arguments["terminateDebuggee"], is_ended);
-        }
-    }
-
-    #[tokio::test]
-    async fn disconnect_removes_the_session_when_the_kill_fails() {
-        let mgr = manager();
-        for (name, kill_fails) in [("healthy", false), ("failing", true)] {
-            let client = DapClient::without_adapter(kill_fails);
-            register(&mgr, name, Some("/app"), client).await;
-        }
-
-        let error = mgr
-            .disconnect(CALLER, None, true)
-            .await
-            .expect_err("the kill failure must be reported");
-        assert!(matches!(&error, DapError::Io(reason) if reason == "injected kill failure"));
-
-        let listed = mgr.list_sessions(CALLER).await;
-        assert_eq!(listed.len(), 1, "the failed session must be gone");
-        assert_eq!(listed[0].session_id, "healthy");
-
-        let next = mgr
-            .disconnect(CALLER, None, true)
-            .await
-            .expect("the remaining session must have become active");
-        assert_eq!(next.session_id, "healthy");
-    }
 }

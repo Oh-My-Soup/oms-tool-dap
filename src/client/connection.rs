@@ -2,6 +2,8 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -13,10 +15,11 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
     sync::{
-        Notify,
+        Notify, Semaphore,
         mpsc::{self, error::SendTimeoutError},
         oneshot,
     },
+    task::AbortHandle,
 };
 
 use super::runtime_state::LiveDapRuntimeState;
@@ -33,11 +36,20 @@ const MAX_QUEUED_REPLIES: usize = 64;
 /// Requests of calls that may wait to be written. Further calls wait until there is room.
 const MAX_QUEUED_REQUESTS: usize = 64;
 
+/// Maximum concurrent in-flight `startDebugging` reverse requests permitted on one connection.
+const MAX_INFLIGHT_START_DEBUGGING: usize = 16;
+
 /// How long the adapter may take to read an answer when [`MAX_QUEUED_REPLIES`] are waiting. After
 /// that it counts as one that does not read its input. Many requests at once are no fault.
 const FULL_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send>;
+
+pub(crate) type ReverseRequestFuture =
+    Pin<Box<dyn Future<Output = Result<Value, DapError>> + Send>>;
+
+pub(crate) type StartDebuggingHandler =
+    Arc<dyn Fn(Option<Value>) -> ReverseRequestFuture + Send + Sync>;
 
 type Answer = Result<Value, DapError>;
 
@@ -159,6 +171,12 @@ pub(super) struct Connection {
     /// Set once, when the connection ends.
     fault: OnceLock<ConnectionFault>,
     next_seq: AtomicU64,
+    /// Optional reverse-request handler exclusively for DAP `startDebugging`.
+    start_debugging_handler: Mutex<Option<StartDebuggingHandler>>,
+    /// Bounds concurrent `startDebugging` reverse-request tasks on this connection.
+    start_debugging_permits: Arc<Semaphore>,
+    /// Active `startDebugging` tasks aborted when the connection ends.
+    reverse_tasks: Mutex<Vec<AbortHandle>>,
 }
 
 impl Connection {
@@ -176,8 +194,25 @@ impl Connection {
             changed: Notify::new(),
             fault: OnceLock::new(),
             next_seq: AtomicU64::new(1),
+            start_debugging_handler: Mutex::new(None),
+            start_debugging_permits: Arc::new(Semaphore::new(MAX_INFLIGHT_START_DEBUGGING)),
+            reverse_tasks: Mutex::new(Vec::new()),
         };
         (connection, queued_requests)
+    }
+
+    pub(super) fn set_start_debugging_handler(&self, handler: StartDebuggingHandler) {
+        *self
+            .start_debugging_handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(handler);
+    }
+
+    pub(super) fn has_start_debugging_handler(&self) -> bool {
+        self.start_debugging_handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     fn lock_pending(&self) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<Answer>>> {
@@ -269,7 +304,7 @@ impl Connection {
     /// Exchange messages with the adapter until it closes its output, breaks the protocol, or does not
     /// read its input in time. Returns which of them it was, for [`Self::end`].
     pub(super) async fn run<R>(
-        &self,
+        self: &Arc<Self>,
         reader: R,
         max_header_bytes: usize,
         writer: BoxAsyncWrite,
@@ -302,7 +337,7 @@ impl Connection {
     }
 
     async fn read_messages<R>(
-        &self,
+        self: &Arc<Self>,
         reader: R,
         max_header_bytes: usize,
         replies: mpsc::Sender<Vec<u8>>,
@@ -351,8 +386,98 @@ impl Connection {
                     self.changed.notify_waiters();
                 }
 
-                // Deny reverse requests (such as `runInTerminal`) fail-closed so confined adapters never escape!
-                Ok(Some(DapWireMessage::Request { seq, command, .. })) => {
+                // Route `startDebugging` to the bounded child-session handler when installed;
+                // deny all other reverse requests (such as `runInTerminal`) fail-closed so
+                // confined adapters never escape!
+                Ok(Some(DapWireMessage::Request {
+                    seq,
+                    command,
+                    arguments,
+                })) => {
+                    if command == "startDebugging" {
+                        let handler = self
+                            .start_debugging_handler
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        if let Some(handler) = handler {
+                            if let Ok(permit) =
+                                Arc::clone(&self.start_debugging_permits).try_acquire_owned()
+                            {
+                                let conn = Arc::clone(self);
+                                let reply_tx = replies.clone();
+                                let handle = tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let outcome = (handler)(arguments).await;
+                                    let response = match outcome {
+                                        Ok(body) => DapWireMessage::Response {
+                                            seq: conn.next_seq(),
+                                            request_seq: seq,
+                                            success: true,
+                                            command: "startDebugging".to_owned(),
+                                            message: None,
+                                            body: Some(body),
+                                        },
+                                        Err(error) => DapWireMessage::Response {
+                                            seq: conn.next_seq(),
+                                            request_seq: seq,
+                                            success: false,
+                                            command: "startDebugging".to_owned(),
+                                            message: Some(error.to_string()),
+                                            body: None,
+                                        },
+                                    };
+                                    if let Ok(frame) =
+                                        encode_dap_frame(&response, conn.max_frame_bytes)
+                                    {
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "connection may have already ended while child session started"
+                                        )]
+                                        let _ =
+                                            reply_tx.send_timeout(frame, FULL_QUEUE_TIMEOUT).await;
+                                    }
+                                })
+                                .abort_handle();
+                                let mut tasks = self
+                                    .reverse_tasks
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                if self.fault.get().is_some() {
+                                    handle.abort();
+                                } else {
+                                    tasks.retain(|existing| !existing.is_finished());
+                                    tasks.push(handle);
+                                }
+                                continue;
+                            }
+
+                            let denial = DapWireMessage::Response {
+                                seq: self.next_seq(),
+                                request_seq: seq,
+                                success: false,
+                                command,
+                                message: Some(format!(
+                                    "too many concurrent startDebugging reverse requests (limit {MAX_INFLIGHT_START_DEBUGGING})"
+                                )),
+                                body: None,
+                            };
+                            let frame = match encode_dap_frame(&denial, self.max_frame_bytes) {
+                                Ok(frame) => frame,
+                                Err(error) => {
+                                    return ConnectionFault::from_error(&error);
+                                }
+                            };
+                            let queued = replies.send_timeout(frame, FULL_QUEUE_TIMEOUT).await;
+                            if let Err(SendTimeoutError::Timeout(_)) = queued {
+                                return ConnectionFault::Framing(format!(
+                                    "the adapter sent more than {MAX_QUEUED_REPLIES} requests without reading the answers"
+                                ));
+                            }
+                            continue;
+                        }
+                    }
+
                     let denial = DapWireMessage::Response {
                         seq: self.next_seq(),
                         request_seq: seq,
@@ -384,10 +509,46 @@ impl Connection {
         }
     }
 
+    /// Abort all in-flight reverse-request tasks (`startDebugging`).
+    pub(super) fn abort_reverse_tasks(&self) {
+        let active_reverse = std::mem::take(
+            &mut *self
+                .reverse_tasks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for task in active_reverse {
+            task.abort();
+        }
+    }
+
+    /// Synchronously mark the connection closed and abort every in-flight reverse-request task
+    /// when [`super::DapClient`] is dropped without calling `disconnect_and_kill()`.
+    pub(super) fn abort_on_drop(&self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "fault may already have been set if the connection ended before Drop"
+        )]
+        let _ = self.fault.set(ConnectionFault::Closed(
+            "the debug client was dropped".to_owned(),
+        ));
+        *self
+            .start_debugging_handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.abort_reverse_tasks();
+        self.changed.notify_waiters();
+    }
+
     /// Mark the connection as ended and wake up everybody who waits for the adapter. Only the first
     /// fault counts.
     pub(super) async fn end(&self, fault: ConnectionFault) {
         let fault = self.fault.get_or_init(|| fault);
+        *self
+            .start_debugging_handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.abort_reverse_tasks();
         let unanswered = std::mem::take(&mut *self.lock_pending());
         for sender in unanswered.into_values() {
             answer_request(sender, Err(fault.to_error()));
